@@ -1,0 +1,62 @@
+{
+  "name": "magpie-page-agswitch",
+  "version": "0.1.0",
+  "description": "magpie page plugin: switch Antigravity desktop between the Google accounts stored by magpie's agy-cli plugin, then restart it.",
+  "author": "iron-water",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "server.mjs",
+    "page",
+    "web",
+    "assets",
+    "server",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "antigravity",
+    "agy",
+    "account-switcher",
+    "windows"
+  ],
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "magpie": ">=0.1.1340"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iron-water/magpie-page-agswitch.git"
+  },
+  "homepage": "https://github.com/iron-water/magpie-page-agswitch#readme",
+  "bugs": {
+    "url": "https://github.com/iron-water/magpie-page-agswitch/issues"
+  },
+  "magpie": {
+    "name": "Antigravity 账号",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij4KICA8cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMWE3M2U4Ii8+CiAgPGNpcmNsZSBjeD0iNTIiIGN5PSI0OCIgcj0iMTYiIGZpbGw9IiNmZmYiLz4KICA8cGF0aCBkPSJNMjYgOTZjMC0xNSAxMi0yNiAyNi0yNnMyNiAxMSAyNiAyNiIgZmlsbD0iI2ZmZiIvPgogIDxwYXRoIGQ9Ik05MiA0MGwxNCAxNC0xNCAxNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPgogIDxwYXRoIGQ9Ik03OCA1NGgyOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgo8L3N2Zz4K",
+    "page": {
+      "title": "AG Switch",
+      "titles": {
+        "zh": "Antigravity 账号",
+        "zh-TW": "Antigravity 帳號"
+      },
+      "file": "page/index.html",
+      "icon": "assets/icon.svg",
+      "service": {
+        "port": 3491,
+        "option": "port"
+      }
+    },
+    "options": {
+      "port": 3491
+    }
+  }
+}

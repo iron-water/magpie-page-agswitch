@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Antigravity 账号</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --fg: #1f2328;
+    --muted: #6b7280;
+    --line: #e3e6ea;
+    --card: #ffffff;
+    --accent: #1a73e8;
+    --accent-fg: #ffffff;
+    --danger: #c5221f;
+  }
+  [data-theme="dark"] {
+    --bg: #17181c;
+    --fg: #e8eaed;
+    --muted: #9aa0a6;
+    --line: #30323a;
+    --card: #202127;
+    --accent: #8ab4f8;
+    --accent-fg: #0b1220;
+    --danger: #f28b82;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #17181c;
+      --fg: #e8eaed;
+      --muted: #9aa0a6;
+      --line: #30323a;
+      --card: #202127;
+      --accent: #8ab4f8;
+      --accent-fg: #0b1220;
+      --danger: #f28b82;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  main { width: min(720px, 100%); margin: 0 auto; padding: 26px 20px 40px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+  h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .01em; }
+  .current { color: var(--muted); margin: 0 0 16px; min-height: 1.5em; }
+  .current b { color: var(--fg); font-weight: 500; }
+  .toolbar { display: flex; gap: 8px; }
+  button {
+    font: inherit;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--fg);
+    border-radius: 8px;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--muted); }
+  button:disabled { cursor: default; opacity: .55; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  .list { display: grid; gap: 8px; }
+  .row {
+    display: flex; align-items: center; gap: 12px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 11px 13px;
+    min-height: 52px;
+  }
+  .row.current { border-color: var(--accent); }
+  .email { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+  .tag { flex: none; color: var(--muted); font-size: 12px; }
+  .row.current .tag { color: var(--accent); }
+  .empty { color: var(--muted); padding: 18px 2px; }
+  .error { color: var(--danger); white-space: pre-wrap; padding: 12px 0; }
+  #overlay {
+    position: fixed; inset: 0;
+    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    display: grid; place-items: center;
+    padding: 24px;
+  }
+  #overlay[hidden] { display: none; }
+  #confirm {
+    position: fixed; inset: 0;
+    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    display: grid; place-items: center;
+    padding: 24px;
+  }
+  #confirm[hidden] { display: none; }
+  .buttons { display: flex; gap: 8px; justify-content: center; margin-top: 16px; }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 22px 24px;
+    min-width: 260px;
+    text-align: center;
+    box-shadow: 0 18px 50px rgba(0,0,0,.18);
+  }
+  .spinner {
+    width: 22px; height: 22px; margin: 0 auto 12px;
+    border: 2px solid var(--line);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Antigravity 账号</h1>
+    <div class="toolbar"><button id="refresh" type="button">刷新</button></div>
+  </header>
+  <p class="current" id="current">读取中…</p>
+  <div class="list" id="list"></div>
+  <div class="error" id="error" hidden></div>
+</main>
+
+<div id="confirm" hidden>
+  <div class="panel">
+    <div id="confirm-text"></div>
+    <div class="buttons">
+      <button id="confirm-cancel" type="button">取消</button>
+      <button id="confirm-ok" type="button" class="primary">确认切换</button>
+    </div>
+  </div>
+</div>
+
+<div id="overlay" hidden>
+  <div class="panel">
+    <div class="spinner"></div>
+    <div id="overlay-text">正在切换并重启…</div>
+  </div>
+</div>
+
+<script>
+const TOKEN = "__AGSWITCH_TOKEN__";
+const listEl = document.getElementById("list");
+const currentEl = document.getElementById("current");
+const errorEl = document.getElementById("error");
+const overlay = document.getElementById("overlay");
+const overlayText = document.getElementById("overlay-text");
+const confirmEl = document.getElementById("confirm");
+const confirmText = document.getElementById("confirm-text");
+const confirmOk = document.getElementById("confirm-ok");
+const confirmCancel = document.getElementById("confirm-cancel");
+let busy = false;
+let pending = null;
+
+const theme = new URLSearchParams(location.search).get("theme");
+if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+
+async function api(path, init = {}) {
+  const response = await fetch(path, {
+    ...init,
+    headers: {
+      "x-agswitch-token": TOKEN,
+      "content-type": "application/json",
+      ...(init.headers || {}),
+    },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body.ok === false) {
+    throw new Error(body.message || `HTTP ${response.status}`);
+  }
+  return body;
+}
+
+function render(data) {
+  errorEl.hidden = true;
+  const current = data.current ? data.current.email : "";
+  currentEl.innerHTML = current ? `当前桌面账号：<b></b>` : "当前桌面账号：未登录";
+  if (current) currentEl.querySelector("b").textContent = current;
+
+  listEl.textContent = "";
+  if (!data.accounts.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "没有找到账号";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const account of data.accounts) {
+    const row = document.createElement("div");
+    row.className = "row" + (account.email === current ? " current" : "");
+
+    const email = document.createElement("div");
+    email.className = "email";
+    email.textContent = account.email;
+    row.appendChild(email);
+
+    if (account.email === current) {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "当前";
+      row.appendChild(tag);
+    } else {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "primary";
+      button.textContent = "切换";
+      button.addEventListener("click", () => askSwitch(account.email, button));
+      row.appendChild(button);
+    }
+    listEl.appendChild(row);
+  }
+}
+
+async function load() {
+  try {
+    render(await api("/api/accounts"));
+  } catch (error) {
+    errorEl.hidden = false;
+    errorEl.textContent = error.message;
+  }
+}
+
+function askSwitch(email, button) {
+  if (busy) return;
+  pending = { email, button };
+  confirmText.textContent = `切换到 ${email}？Antigravity 会关闭并重新打开，未保存的内容请先保存。`;
+  confirmEl.hidden = false;
+}
+
+function closeConfirm() {
+  confirmEl.hidden = true;
+  pending = null;
+}
+
+confirmCancel.addEventListener("click", closeConfirm);
+confirmOk.addEventListener("click", () => {
+  const next = pending;
+  closeConfirm();
+  if (next) doSwitch(next.email, next.button);
+});
+
+async function doSwitch(email, button) {
+  if (busy) return;
+  busy = true;
+  button.disabled = true;
+  errorEl.hidden = true;
+  overlayText.textContent = `正在切换到 ${email} 并重启…`;
+  overlay.hidden = false;
+  try {
+    const result = await api("/api/switch", { method: "POST", body: JSON.stringify({ email }) });
+    overlayText.textContent = result.already ? "已经是当前账号" : "切换完成";
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  } catch (error) {
+    overlay.hidden = true;
+    errorEl.hidden = false;
+    errorEl.textContent = error.message;
+  } finally {
+    busy = false;
+    button.disabled = false;
+    overlay.hidden = true;
+    load();
+  }
+}
+
+document.getElementById("refresh").addEventListener("click", load);
+load();
+</script>
+</body>
+</html>
