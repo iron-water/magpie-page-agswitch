@@ -73,7 +73,23 @@
     min-height: 52px;
   }
   .row.current { border-color: var(--accent); }
-  .email { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+  .account-body { flex: 1; min-width: 0; display: grid; gap: 6px; }
+  .email { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    font: 11px/1.2 inherit;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .chip:hover { border-color: var(--muted); }
+  .chip.on[data-tag="recent"] { color: var(--accent); border-color: var(--accent); }
+  .chip.on[data-tag="pro"] { color: #b45309; border-color: #b45309; }
+  .chip.on[data-tag="disabled"] { color: var(--danger); border-color: var(--danger); }
+  [data-theme="dark"] .chip.on[data-tag="pro"] { color: #f2b544; border-color: #f2b544; }
   .tag { flex: none; color: var(--muted); font-size: 12px; }
   .row.current .tag { color: var(--accent); }
   .empty { color: var(--muted); padding: 18px 2px; }
@@ -154,6 +170,13 @@ const confirmOk = document.getElementById("confirm-ok");
 const confirmCancel = document.getElementById("confirm-cancel");
 let busy = false;
 let pending = null;
+let state = null;
+
+const TAG_DEFS = [
+  ["recent", "刚刚用过"],
+  ["pro", "付费 Pro"],
+  ["disabled", "已禁用"],
+];
 
 const theme = new URLSearchParams(location.search).get("theme");
 if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
@@ -175,6 +198,7 @@ async function api(path, init = {}) {
 }
 
 function render(data) {
+  state = data;
   errorEl.hidden = true;
   const current = data.current ? data.current.email : "";
   currentEl.innerHTML = current ? `当前桌面账号：<b></b>` : "当前桌面账号：未登录";
@@ -193,10 +217,28 @@ function render(data) {
     const row = document.createElement("div");
     row.className = "row" + (account.email === current ? " current" : "");
 
+    const body = document.createElement("div");
+    body.className = "account-body";
+
     const email = document.createElement("div");
     email.className = "email";
     email.textContent = account.email;
-    row.appendChild(email);
+    body.appendChild(email);
+
+    const chips = document.createElement("div");
+    chips.className = "chips";
+    const activeTags = account.tags || [];
+    for (const [tag, label] of TAG_DEFS) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chip" + (activeTags.includes(tag) ? " on" : "");
+      chip.dataset.tag = tag;
+      chip.textContent = label;
+      chip.addEventListener("click", () => toggleTag(account.email, tag, chip));
+      chips.appendChild(chip);
+    }
+    body.appendChild(chips);
+    row.appendChild(body);
 
     if (account.email === current) {
       const tag = document.createElement("span");
@@ -221,6 +263,25 @@ async function load() {
   } catch (error) {
     errorEl.hidden = false;
     errorEl.textContent = error.message;
+  }
+}
+
+async function toggleTag(email, tag, chip) {
+  if (busy || !state) return;
+  chip.disabled = true;
+  errorEl.hidden = true;
+  try {
+    const result = await api("/api/tags", {
+      method: "POST",
+      body: JSON.stringify({ email, tag }),
+    });
+    const account = state.accounts.find((row) => row.email === email);
+    if (account) account.tags = result.tags;
+    render(state);
+  } catch (error) {
+    errorEl.hidden = false;
+    errorEl.textContent = error.message;
+    chip.disabled = false;
   }
 }
 

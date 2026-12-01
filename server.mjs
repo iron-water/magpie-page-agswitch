@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import fsp from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,10 +14,16 @@ const powershell = process.env.SystemRoot
   : "powershell.exe";
 
 const TOKEN = randomBytes(24).toString("hex");
+const CONFIG_ROOT = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+const TAGS_FILE = path.join(CONFIG_ROOT, "magpie", "page-agswitch-tags.json");
+const TAG_ORDER = ["recent", "pro", "disabled"];
+const TAG_SET = new Set(TAG_ORDER);
 let OWN = new Set();
 let html = "";
 let cache = null;
 let busy = false;
+let tags = {};
+let savingTags = Promise.resolve();
 
 class HttpError extends Error {
   constructor(status, message, detail) {
@@ -75,6 +82,45 @@ function lastJson(text) {
     }
   }
   return null;
+}
+
+async function loadTags() {
+  try {
+    const document = JSON.parse(await fsp.readFile(TAGS_FILE, "utf8"));
+    const accounts = document?.accounts;
+    if (!accounts || typeof accounts !== "object") return;
+    for (const [email, list] of Object.entries(accounts)) {
+      if (typeof email !== "string" || !Array.isArray(list)) continue;
+      const clean = TAG_ORDER.filter((tag) => list.includes(tag));
+      if (clean.length) tags[email.trim().toLowerCase()] = clean;
+    }
+  } catch {
+    // No file yet, or it is unreadable; starting empty is fine.
+  }
+}
+
+function tagsFor(email) {
+  return tags[String(email ?? "").trim().toLowerCase()] || [];
+}
+
+function withTags(value) {
+  return {
+    ...value,
+    accounts: value.accounts.map((account) => ({ ...account, tags: tagsFor(account.email) })),
+  };
+}
+
+function queueTagsSave() {
+  const snapshot = JSON.stringify({ version: 1, accounts: tags }, null, 2);
+  savingTags = savingTags
+    .then(async () => {
+      await fsp.mkdir(path.dirname(TAGS_FILE), { recursive: true });
+      const temporary = `${TAGS_FILE}.tmp`;
+      await fsp.writeFile(temporary, snapshot, "utf8");
+      await fsp.rename(temporary, TAGS_FILE);
+    })
+    .catch((error) => console.error("[agswitch] tags:", error));
+  return savingTags;
 }
 
 async function listAccounts(force = false) {
@@ -194,12 +240,28 @@ async function handle(req, res, port) {
 
   if (url.pathname === "/api/accounts" && req.method === "GET") {
     const value = await listAccounts();
-    return json(req, res, 200, { ok: true, ...value });
+    return json(req, res, 200, { ok: true, ...withTags(value) });
   }
   if (url.pathname === "/api/refresh" && req.method === "POST") {
     cache = null;
     const value = await listAccounts(true);
-    return json(req, res, 200, { ok: true, ...value });
+    return json(req, res, 200, { ok: true, ...withTags(value) });
+  }
+  if (url.pathname === "/api/tags" && req.method === "POST") {
+    const body = await readBody(req);
+    const email = String(body.email ?? "").trim();
+    const tag = String(body.tag ?? "");
+    if (!email || email.length > 320) throw new HttpError(400, "缺少账号");
+    if (!TAG_SET.has(tag)) throw new HttpError(400, "未知标签");
+    const key = email.toLowerCase();
+    const next = new Set(tags[key] || []);
+    if (next.has(tag)) next.delete(tag);
+    else next.add(tag);
+    const list = TAG_ORDER.filter((name) => next.has(name));
+    if (list.length) tags[key] = list;
+    else delete tags[key];
+    await queueTagsSave();
+    return json(req, res, 200, { ok: true, email, tags: list });
   }
   if (url.pathname === "/api/switch" && req.method === "POST") {
     const body = await readBody(req);
@@ -212,6 +274,7 @@ async function handle(req, res, port) {
 }
 
 export async function startServer(options = {}) {
+  await loadTags();
   html = await fsp.readFile(uiFile, "utf8");
   html = html.replaceAll("__AGSWITCH_TOKEN__", TOKEN);
 

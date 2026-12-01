@@ -28,6 +28,20 @@ sidebar.
 Save unsaved work first. If Antigravity stays open because a save dialog is
 showing, the switch stops and reports it instead of forcing the app closed.
 
+## Tags
+
+Each account row has three manual tag buttons:
+
+- **刚刚用过**
+- **付费 Pro**
+- **已禁用**
+
+Click a tag to turn it on or off for that account. Tags are not read from
+Google or magpie; they are stored only in
+`~/.config/magpie/page-agswitch-tags.json` (`XDG_CONFIG_HOME` when set), keyed
+by email. They survive plugin reinstalls and are shared by every magpie window
+on this computer.
+
 ## Requirements
 
 - Windows 10/11.
