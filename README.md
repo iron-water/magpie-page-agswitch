@@ -32,11 +32,13 @@ showing, the switch stops and reports it instead of forcing the app closed.
 
 Each account row has:
 
-- **用量** — click to read that account's current quota with `agy`. It shows
-  the busiest 5-hour window (or the first window when there is no 5-hour one)
-  and lists every measured window in the tooltip. A read makes the same
-  Antigravity requests `agy /usage` does and usually takes 5–20 seconds; it can
-  take longer behind a slow proxy. Nothing is read in the background.
+- **用量** — click to read that account's current quota with `agy`. It lists
+  every measured slot (for example Gemini · 5h, Gemini · 7d, Claude & GPT · 5h,
+  Claude & GPT · 7d) with a used-percentage bar; the chip says how many slots
+  were returned (`用量 · 4 槽`). Free accounts may return fewer slots, paid
+  accounts several. A read makes the same Antigravity requests `agy /usage`
+  does and usually takes 5–20 seconds; it can take longer behind a slow proxy.
+  Nothing is read in the background.
 - **免费 Pro / 付费 Pro** — both are always shown; the default is **免费 Pro**.
   Click to switch the account between free and paid. This is your manual label,
   not a value read from Google.
