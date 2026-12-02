@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -16,14 +17,16 @@ const powershell = process.env.SystemRoot
 const TOKEN = randomBytes(24).toString("hex");
 const CONFIG_ROOT = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
 const TAGS_FILE = path.join(CONFIG_ROOT, "magpie", "page-agswitch-tags.json");
-const TAG_ORDER = ["recent", "pro", "disabled"];
-const TAG_SET = new Set(TAG_ORDER);
+const ACCOUNTS_ROOT = path.join(os.homedir(), ".local", "state", "magpie-agy-bridge", "accounts");
+const APP_STORAGE = path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Antigravity", "app_storage.json");
 let OWN = new Set();
 let html = "";
 let cache = null;
 let busy = false;
 let tags = {};
 let savingTags = Promise.resolve();
+let usageByEmail = new Map();
+let usageBusy = false;
 
 class HttpError extends Error {
   constructor(status, message, detail) {
@@ -89,10 +92,20 @@ async function loadTags() {
     const document = JSON.parse(await fsp.readFile(TAGS_FILE, "utf8"));
     const accounts = document?.accounts;
     if (!accounts || typeof accounts !== "object") return;
-    for (const [email, list] of Object.entries(accounts)) {
-      if (typeof email !== "string" || !Array.isArray(list)) continue;
-      const clean = TAG_ORDER.filter((tag) => list.includes(tag));
-      if (clean.length) tags[email.trim().toLowerCase()] = clean;
+    for (const [email, value] of Object.entries(accounts)) {
+      if (typeof email !== "string") continue;
+      let pro = "free";
+      let disabled = false;
+      if (Array.isArray(value)) {
+        pro = value.includes("pro") ? "paid" : "free";
+        disabled = value.includes("disabled");
+      } else if (value && typeof value === "object") {
+        pro = value.pro === "paid" ? "paid" : "free";
+        disabled = value.disabled === true;
+      } else {
+        continue;
+      }
+      if (pro === "paid" || disabled) tags[email.trim().toLowerCase()] = { pro, disabled };
     }
   } catch {
     // No file yet, or it is unreadable; starting empty is fine.
@@ -100,18 +113,26 @@ async function loadTags() {
 }
 
 function tagsFor(email) {
-  return tags[String(email ?? "").trim().toLowerCase()] || [];
+  const saved = tags[String(email ?? "").trim().toLowerCase()];
+  return {
+    pro: saved?.pro === "paid" ? "paid" : "free",
+    disabled: saved?.disabled === true,
+  };
 }
 
 function withTags(value) {
   return {
     ...value,
-    accounts: value.accounts.map((account) => ({ ...account, tags: tagsFor(account.email) })),
+    accounts: value.accounts.map((account) => ({
+      ...account,
+      tags: tagsFor(account.email),
+      usage: usageByEmail.get(account.email.toLowerCase()) || null,
+    })),
   };
 }
 
 function queueTagsSave() {
-  const snapshot = JSON.stringify({ version: 1, accounts: tags }, null, 2);
+  const snapshot = JSON.stringify({ version: 2, accounts: tags }, null, 2);
   savingTags = savingTags
     .then(async () => {
       await fsp.mkdir(path.dirname(TAGS_FILE), { recursive: true });
@@ -123,16 +144,144 @@ function queueTagsSave() {
   return savingTags;
 }
 
+async function scanAccounts() {
+  let entries = [];
+  try {
+    entries = await fsp.readdir(ACCOUNTS_ROOT, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(ACCOUNTS_ROOT, entry.name, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    try {
+      const [raw, stat] = await Promise.all([fsp.readFile(file, "utf8"), fsp.stat(file)]);
+      const document = JSON.parse(raw);
+      const token = document?.token;
+      if (!token?.refresh_token) continue;
+      const email = String(document.id_token_email ?? "").trim();
+      if (!email) continue;
+      rows.push({ email, expiry: String(token.expiry ?? ""), home: entry.name, at: stat.mtimeMs });
+    } catch {
+      // A half-written home is skipped until it is readable.
+    }
+  }
+  const latest = new Map();
+  for (const row of rows) {
+    const key = row.email.toLowerCase();
+    const previous = latest.get(key);
+    if (!previous || row.at > previous.at) latest.set(key, row);
+  }
+  return [...latest.values()]
+    .sort((a, b) => a.email.localeCompare(b.email))
+    .map(({ email, expiry, home }) => ({ email, expiry, home }));
+}
+
+async function readCurrentEmail() {
+  try {
+    const document = JSON.parse(await fsp.readFile(APP_STORAGE, "utf8"));
+    const key = Object.keys(document).find((name) => /^(agy|jetski)\.onboarding\.lastLoginUsername$/.test(name));
+    const email = key ? String(document[key] ?? "").trim() : "";
+    if (email) return email;
+  } catch {
+    // Antigravity has not written its state yet.
+  }
+  return "";
+}
+
 async function listAccounts(force = false) {
   if (!force && cache && Date.now() - cache.at < 2000) return cache.value;
-  const result = await runPowerShell(["-List", "-Json"], 30_000);
-  const parsed = lastJson(result.stdout);
-  if (!parsed || !Array.isArray(parsed.accounts)) {
-    const detail = (result.stderr || result.stdout || "no output").trim().slice(0, 2000);
-    throw new HttpError(500, `读取账号失败：${detail}`);
+  const accounts = await scanAccounts();
+  const email = await readCurrentEmail();
+  const value = { accounts, current: email ? { email } : null };
+  cache = { at: Date.now(), value };
+  return value;
+}
+
+function findAgy() {
+  const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const candidates = [
+    process.env.AGY_PATH,
+    path.join(local, "agy", "bin", "agy.exe"),
+    path.join(local, "magpie-agy-cli", "agy.exe"),
+    path.join(local, "Programs", "Antigravity", "bin", "agy.exe"),
+  ].filter(Boolean);
+  return candidates.find((candidate) => {
+    try { return fs.existsSync(candidate); } catch { return false; }
+  }) || "agy";
+}
+
+function runAgyUsage(home) {
+  return new Promise((resolve, reject) => {
+    const accountHome = path.join(ACCOUNTS_ROOT, home);
+    const env = {
+      ...process.env,
+      HOME: accountHome,
+      USERPROFILE: accountHome,
+      SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    };
+    execFile(
+      findAgy(),
+      ["-p", "/usage", "--output-format", "json", "--print-timeout", "60s"],
+      { env, windowsHide: true, timeout: 90_000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8" },
+      (error, stdout, stderr) => {
+        const output = String(stdout ?? "").trim();
+        let report = null;
+        try { report = output ? JSON.parse(output) : null; } catch { }
+        if (report) {
+          resolve(report);
+          return;
+        }
+        const detail = String(stderr ?? "").trim() || output || (error?.message ?? "agy usage 没有输出");
+        reject(new Error(detail.replace(/\s+/g, " ").slice(0, 500)));
+      },
+    );
+  });
+}
+
+export function parseUsageReport(report) {
+  if (report?.status !== "SUCCESS" || report?.command?.name !== "usage") {
+    const said = String(report?.error || report?.response || "agy 没有返回用量数据");
+    if (/authentication|sign in|login|unauthenticated/i.test(said)) {
+      throw new Error("该账号需要重新登录，无法读取用量");
+    }
+    throw new Error(said.replace(/\s+/g, " ").slice(0, 500));
   }
-  cache = { at: Date.now(), value: parsed };
-  return parsed;
+  const groups = Array.isArray(report.command.data?.groups) ? report.command.data.groups : [];
+  const windows = [];
+  for (const group of groups) {
+    const pool = String(group?.displayName ?? group?.display_name ?? group?.name ?? "Quota")
+      .replace(/\s+models$/i, "").trim();
+    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      if (bucket?.disabled === true) continue;
+      const remaining = bucket?.remaining;
+      let fraction = bucket?.remainingFraction ?? bucket?.remaining_fraction;
+      if (fraction === undefined) fraction = remaining?.remainingFraction ?? remaining?.remaining_fraction;
+      if (fraction === undefined && remaining?.case === "remainingFraction") fraction = remaining.value;
+      const number = typeof fraction === "number" ? fraction : Number(fraction);
+      if (!Number.isFinite(number) || number < 0 || number > 1) continue;
+      const used = Math.round((1 - number) * 1000) / 10;
+      const raw = String(bucket?.displayName ?? bucket?.display_name ?? bucket?.name ?? bucket?.bucketId ?? bucket?.id ?? "quota");
+      const label = /5\s*h|5\s*hours?|five[ _-]?hours?|session/i.test(raw)
+        ? "5h"
+        : /7\s*d|7\s*days?|week/i.test(raw) ? "7d" : raw;
+      const reset = bucket?.resetTime ?? bucket?.reset_time ?? null;
+      windows.push({ pool, label, used, resetsAt: reset });
+    }
+  }
+  if (!windows.length) throw new Error("没有可用的 quota 数据");
+  const five = windows.filter((window) => window.label === "5h");
+  const primary = (five.length ? five : windows).slice().sort((a, b) => b.used - a.used)[0];
+  return { primary, windows, fetchedAt: new Date().toISOString() };
+}
+
+async function fetchUsage(account) {
+  const report = await runAgyUsage(account.home);
+  const usage = parseUsageReport(report);
+  usageByEmail.set(account.email.toLowerCase(), usage);
+  return usage;
 }
 
 function readBody(req) {
@@ -252,16 +401,34 @@ async function handle(req, res, port) {
     const email = String(body.email ?? "").trim();
     const tag = String(body.tag ?? "");
     if (!email || email.length > 320) throw new HttpError(400, "缺少账号");
-    if (!TAG_SET.has(tag)) throw new HttpError(400, "未知标签");
+    if (tag !== "pro" && tag !== "disabled") throw new HttpError(400, "未知标签");
     const key = email.toLowerCase();
-    const next = new Set(tags[key] || []);
-    if (next.has(tag)) next.delete(tag);
-    else next.add(tag);
-    const list = TAG_ORDER.filter((name) => next.has(name));
-    if (list.length) tags[key] = list;
+    const current = tags[key] || { pro: "free", disabled: false };
+    if (tag === "pro") current.pro = current.pro === "paid" ? "free" : "paid";
+    else current.disabled = !current.disabled;
+    if (current.pro === "paid" || current.disabled) tags[key] = current;
     else delete tags[key];
     await queueTagsSave();
-    return json(req, res, 200, { ok: true, email, tags: list });
+    return json(req, res, 200, { ok: true, email, tags: tagsFor(email) });
+  }
+  if (url.pathname === "/api/usage" && req.method === "POST") {
+    if (usageBusy) throw new HttpError(409, "另一个用量读取正在进行，请稍候");
+    usageBusy = true;
+    try {
+      const body = await readBody(req);
+      const email = String(body.email ?? "").trim();
+      if (!email) throw new HttpError(400, "缺少账号");
+      const value = await listAccounts(true);
+      const target = value.accounts.find((row) => row.email.toLowerCase() === email.toLowerCase());
+      if (!target) throw new HttpError(400, "没有这个账号");
+      const usage = await fetchUsage(target);
+      return json(req, res, 200, { ok: true, usage });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(502, error?.message || "读取用量失败");
+    } finally {
+      usageBusy = false;
+    }
   }
   if (url.pathname === "/api/switch" && req.method === "POST") {
     const body = await readBody(req);
@@ -275,6 +442,7 @@ async function handle(req, res, port) {
 
 export async function startServer(options = {}) {
   await loadTags();
+  await listAccounts(true);
   html = await fsp.readFile(uiFile, "utf8");
   html = html.replaceAll("__AGSWITCH_TOKEN__", TOKEN);
 

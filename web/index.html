@@ -86,10 +86,11 @@
     cursor: pointer;
   }
   .chip:hover { border-color: var(--muted); }
-  .chip.on[data-tag="recent"] { color: var(--accent); border-color: var(--accent); }
-  .chip.on[data-tag="pro"] { color: #b45309; border-color: #b45309; }
+  .chip.usage.ready { color: var(--accent); border-color: var(--accent); }
+  .chip.pro.free { color: var(--muted); }
+  .chip.pro.paid { color: #b45309; border-color: #b45309; }
   .chip.on[data-tag="disabled"] { color: var(--danger); border-color: var(--danger); }
-  [data-theme="dark"] .chip.on[data-tag="pro"] { color: #f2b544; border-color: #f2b544; }
+  [data-theme="dark"] .chip.pro.paid { color: #f2b544; border-color: #f2b544; }
   .tag { flex: none; color: var(--muted); font-size: 12px; }
   .row.current .tag { color: var(--accent); }
   .empty { color: var(--muted); padding: 18px 2px; }
@@ -171,12 +172,7 @@ const confirmCancel = document.getElementById("confirm-cancel");
 let busy = false;
 let pending = null;
 let state = null;
-
-const TAG_DEFS = [
-  ["recent", "刚刚用过"],
-  ["pro", "付费 Pro"],
-  ["disabled", "已禁用"],
-];
+let usageBusy = false;
 
 const theme = new URLSearchParams(location.search).get("theme");
 if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
@@ -227,16 +223,31 @@ function render(data) {
 
     const chips = document.createElement("div");
     chips.className = "chips";
-    const activeTags = account.tags || [];
-    for (const [tag, label] of TAG_DEFS) {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "chip" + (activeTags.includes(tag) ? " on" : "");
-      chip.dataset.tag = tag;
-      chip.textContent = label;
-      chip.addEventListener("click", () => toggleTag(account.email, tag, chip));
-      chips.appendChild(chip);
-    }
+    const active = account.tags || { pro: "free", disabled: false };
+
+    const usageChip = document.createElement("button");
+    usageChip.type = "button";
+    usageChip.className = "chip usage" + (account.usage ? " ready" : "");
+    usageChip.textContent = usageLabel(account.usage);
+    usageChip.title = usageTitle(account.usage);
+    usageChip.addEventListener("click", () => fetchUsage(account.email, usageChip));
+    chips.appendChild(usageChip);
+
+    const proChip = document.createElement("button");
+    proChip.type = "button";
+    proChip.className = "chip pro " + (active.pro === "paid" ? "paid" : "free");
+    proChip.textContent = active.pro === "paid" ? "付费 Pro" : "免费 Pro";
+    proChip.addEventListener("click", () => toggleTag(account.email, "pro", proChip));
+    chips.appendChild(proChip);
+
+    const disabledChip = document.createElement("button");
+    disabledChip.type = "button";
+    disabledChip.className = "chip" + (active.disabled ? " on" : "");
+    disabledChip.dataset.tag = "disabled";
+    disabledChip.textContent = "已禁用";
+    disabledChip.addEventListener("click", () => toggleTag(account.email, "disabled", disabledChip));
+    chips.appendChild(disabledChip);
+
     body.appendChild(chips);
     row.appendChild(body);
 
@@ -263,6 +274,44 @@ async function load() {
   } catch (error) {
     errorEl.hidden = false;
     errorEl.textContent = error.message;
+  }
+}
+
+function usageLabel(usage) {
+  if (!usage?.primary) return "用量";
+  const primary = usage.primary;
+  const used = Number.isFinite(Number(primary.used)) ? Math.round(Number(primary.used)) : "?";
+  return `${primary.label || "用量"} ${used}%`;
+}
+
+function usageTitle(usage) {
+  if (!usage?.windows?.length) return "点击读取当前时段用量";
+  return usage.windows.map((window) => `${window.pool} ${window.label}: ${window.used}%`).join(" · ");
+}
+
+async function fetchUsage(email, chip) {
+  if (busy || usageBusy || !state) return;
+  usageBusy = true;
+  chip.disabled = true;
+  chip.textContent = "读取中…";
+  errorEl.hidden = true;
+  try {
+    const result = await api("/api/usage", {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    });
+    const account = state.accounts.find((row) => row.email === email);
+    if (account) account.usage = result.usage;
+    render(state);
+  } catch (error) {
+    errorEl.hidden = false;
+    errorEl.textContent = error.message;
+    const account = state.accounts.find((row) => row.email === email);
+    chip.textContent = usageLabel(account?.usage);
+    chip.title = usageTitle(account?.usage);
+    chip.disabled = false;
+  } finally {
+    usageBusy = false;
   }
 }
 
