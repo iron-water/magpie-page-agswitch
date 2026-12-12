@@ -17,8 +17,25 @@ const powershell = process.env.SystemRoot
 const TOKEN = randomBytes(24).toString("hex");
 const CONFIG_ROOT = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
 const TAGS_FILE = path.join(CONFIG_ROOT, "magpie", "page-agswitch-tags.json");
-const ACCOUNTS_ROOT = path.join(os.homedir(), ".local", "state", "magpie-agy-bridge", "accounts");
-const APP_STORAGE = path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Antigravity", "app_storage.json");
+const ACCOUNTS_ROOT = process.env.AGSWITCH_ACCOUNTS_ROOT
+  || path.join(os.homedir(), ".local", "state", "magpie-agy-bridge", "accounts");
+const APP_STORAGE = process.env.AGSWITCH_APP_STORAGE
+  || path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Antigravity", "app_storage.json");
+const DAEMON_ROOT = process.env.AGSWITCH_DAEMON
+  || path.join(os.homedir(), ".gemini", "antigravity", "daemon");
+
+// agy's usage command is a plain quota read. The older print-mode form runs a
+// full agent turn, so it is only a fallback: it is slower and its output can
+// carry extra lines that are not JSON.
+const USAGE_ARGS = ["usage", "--json"];
+const PRINT_USAGE_ARGS = ["-p", "/usage", "--output-format", "json", "--print-timeout", "60s"];
+const USAGE_DEADLINE_MS = 150_000;
+const USAGE_SUBCOMMAND_TIMEOUT_MS = 45_000;
+const USAGE_PRINT_TIMEOUT_MS = 90_000;
+const USAGE_ATTEMPTS = 2;
+const USAGE_CONCURRENCY = 2;
+const ACCOUNT_CACHE_MS = 2000;
+
 let OWN = new Set();
 let html = "";
 let cache = null;
@@ -26,7 +43,9 @@ let busy = false;
 let tags = {};
 let savingTags = Promise.resolve();
 let usageByEmail = new Map();
-let usageBusy = false;
+const usageInFlight = new Map();
+let previousAccounts = [];
+let usageSubcommand = true;
 
 class HttpError extends Error {
   constructor(status, message, detail) {
@@ -34,6 +53,17 @@ class HttpError extends Error {
     this.status = status;
     this.detail = detail;
   }
+}
+
+class ProbeError extends Error {
+  constructor(message, retryable) {
+    super(message);
+    this.retryable = retryable === true;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function corsHeaders(req) {
@@ -58,7 +88,7 @@ function json(req, res, status, body) {
   res.end(text);
 }
 
-function runPowerShell(args, timeout = 120_000) {
+function runPowerShell(args, timeout = 240_000) {
   return new Promise((resolve) => {
     execFile(
       powershell,
@@ -75,13 +105,35 @@ function runPowerShell(args, timeout = 120_000) {
   });
 }
 
-function lastJson(text) {
-  const lines = String(text ?? "").trim().split(/\r?\n/).filter(Boolean);
+// agy and PowerShell both add their own lines around a JSON payload (banners,
+// update notices, MCP warnings). Read the last JSON object instead of insisting
+// that the whole stream is one document, otherwise a single stray line turns a
+// good answer into "no output".
+export function pickJson(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // not one document; look for the last line that is
+  }
+  const lines = raw.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{") || !line.endsWith("}")) continue;
     try {
-      return JSON.parse(lines[i]);
+      return JSON.parse(line);
     } catch {
       // keep looking
+    }
+  }
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      return JSON.parse(raw.slice(start, end + 1));
+    } catch {
+      // nothing usable
     }
   }
   return null;
@@ -144,6 +196,147 @@ function queueTagsSave() {
   return savingTags;
 }
 
+function alivePid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function postLocalJson(port, urlPath, headers, body, timeout = 3000) {
+  return new Promise((resolve) => {
+    const payload = body ?? "{}";
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const request = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: urlPath,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload),
+          ...headers,
+        },
+      },
+      (response) => {
+        const chunks = [];
+        let size = 0;
+        response.on("data", (chunk) => {
+          size += chunk.length;
+          if (size > 512 * 1024) {
+            request.destroy();
+            done(null);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on("end", () => {
+          if (response.statusCode !== 200) {
+            done(null);
+            return;
+          }
+          try {
+            done(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          } catch {
+            done(null);
+          }
+        });
+        response.on("error", () => done(null));
+      },
+    );
+    request.setTimeout(timeout, () => {
+      request.destroy();
+      done(null);
+    });
+    request.on("error", () => done(null));
+    request.write(payload);
+    request.end();
+  });
+}
+
+// The signed-in account of the running desktop app. Antigravity's language
+// server publishes a hub_<port>.json next to its daemon; asking it is the only
+// way to know what the app actually shows, which is not the same thing as the
+// shared credential: magpie's agy-cli plugin rewrites `gemini:antigravity`
+// whenever it rotates accounts, so the credential can name an account the
+// desktop never signed in with.
+async function readLiveSession() {
+  let names = [];
+  try {
+    names = await fsp.readdir(DAEMON_ROOT);
+  } catch {
+    return null;
+  }
+  const hubs = [];
+  for (const name of names) {
+    if (!/^hub_\d+\.json$/i.test(name)) continue;
+    const file = path.join(DAEMON_ROOT, name);
+    try {
+      const [raw, stat] = await Promise.all([fsp.readFile(file, "utf8"), fsp.stat(file)]);
+      const document = JSON.parse(raw);
+      const pid = Number(document?.pid);
+      const port = Number(document?.httpPort);
+      const csrf = String(document?.csrfToken ?? "");
+      if (!Number.isInteger(pid) || !(port > 0) || !csrf) continue;
+      hubs.push({ pid, port, csrf, at: stat.mtimeMs });
+    } catch {
+      // A half-written hub is skipped; the next one may still answer.
+    }
+  }
+  hubs.sort((a, b) => b.at - a.at);
+  for (const hub of hubs.slice(0, 8)) {
+    if (!alivePid(hub.pid)) continue;
+    const body = await postLocalJson(
+      hub.port,
+      "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+      { "x-antigravity-csrf-token": hub.csrf },
+      "{}",
+    );
+    const email = String(body?.userStatus?.email ?? "").trim();
+    if (email) return { email, pid: hub.pid, port: hub.port };
+  }
+  return null;
+}
+
+async function readStoredEmail() {
+  try {
+    const document = JSON.parse(await fsp.readFile(APP_STORAGE, "utf8"));
+    const key = Object.keys(document).find((name) => /^(agy|jetski)\.onboarding\.lastLoginUsername$/.test(name));
+    return key ? String(document[key] ?? "").trim() : "";
+  } catch {
+    // Antigravity has not written its state yet.
+    return "";
+  }
+}
+
+async function readAccountToken(home) {
+  const file = path.join(ACCOUNTS_ROOT, home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  let stat;
+  try {
+    stat = await fsp.stat(file);
+  } catch {
+    return null;
+  }
+  // Reading can fail while a probe or magpie rewrites the file; that is the
+  // caller's cue to retry instead of dropping the account.
+  const raw = await fsp.readFile(file, "utf8");
+  const document = JSON.parse(raw);
+  const token = document?.token;
+  if (!token?.refresh_token) return null;
+  const email = String(document.id_token_email ?? "").trim();
+  if (!email) return null;
+  return { email, expiry: String(token.expiry ?? ""), home, at: stat.mtimeMs };
+}
+
 async function scanAccounts() {
   let entries = [];
   try {
@@ -152,20 +345,36 @@ async function scanAccounts() {
     return [];
   }
   const rows = [];
+  const unreadable = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const file = path.join(ACCOUNTS_ROOT, entry.name, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    let row = null;
+    let failed = false;
     try {
-      const [raw, stat] = await Promise.all([fsp.readFile(file, "utf8"), fsp.stat(file)]);
-      const document = JSON.parse(raw);
-      const token = document?.token;
-      if (!token?.refresh_token) continue;
-      const email = String(document.id_token_email ?? "").trim();
-      if (!email) continue;
-      rows.push({ email, expiry: String(token.expiry ?? ""), home: entry.name, at: stat.mtimeMs });
+      row = await readAccountToken(entry.name);
     } catch {
-      // A half-written home is skipped until it is readable.
+      failed = true;
     }
+    if (failed) {
+      await sleep(90);
+      try {
+        row = await readAccountToken(entry.name);
+        failed = false;
+      } catch {
+        failed = true;
+      }
+    }
+    if (failed) {
+      unreadable.push(entry.name);
+      continue;
+    }
+    if (row) rows.push(row);
+  }
+  // Keep the last known row of a home that is being rewritten, so a running
+  // usage probe can never make an account vanish from the list.
+  for (const home of unreadable) {
+    const known = previousAccounts.find((row) => row.home === home);
+    if (known) rows.push({ ...known, stale: true });
   }
   const latest = new Map();
   for (const row of rows) {
@@ -173,36 +382,49 @@ async function scanAccounts() {
     const previous = latest.get(key);
     if (!previous || row.at > previous.at) latest.set(key, row);
   }
-  return [...latest.values()]
+  const value = [...latest.values()]
     .sort((a, b) => a.email.localeCompare(b.email))
     .map(({ email, expiry, home }) => ({ email, expiry, home }));
-}
-
-async function readCurrentEmail() {
-  try {
-    const document = JSON.parse(await fsp.readFile(APP_STORAGE, "utf8"));
-    const key = Object.keys(document).find((name) => /^(agy|jetski)\.onboarding\.lastLoginUsername$/.test(name));
-    const email = key ? String(document[key] ?? "").trim() : "";
-    if (email) return email;
-  } catch {
-    // Antigravity has not written its state yet.
-  }
-  return "";
+  if (value.length) previousAccounts = value;
+  return value;
 }
 
 async function listAccounts(force = false) {
-  if (!force && cache && Date.now() - cache.at < 2000) return cache.value;
+  if (!force && cache && Date.now() - cache.at < ACCOUNT_CACHE_MS) return cache.value;
   const accounts = await scanAccounts();
-  const email = await readCurrentEmail();
-  const value = { accounts, current: email ? { email } : null };
+  const [live, stored] = await Promise.all([readLiveSession(), readStoredEmail()]);
+  const email = live?.email || stored || "";
+  const value = {
+    accounts,
+    current: email
+      ? { email, source: live?.email ? "live" : "stored", live: live?.email || "", stored }
+      : null,
+    checkedAt: new Date().toISOString(),
+  };
   cache = { at: Date.now(), value };
   return value;
+}
+
+// A forced rescan can miss the very account the user clicked while its token
+// file is being rewritten. Retry, then fall back to the last good snapshot.
+async function findAccount(email) {
+  const wanted = String(email ?? "").trim().toLowerCase();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const value = await listAccounts(true);
+    const hit = value.accounts.find((row) => row.email.toLowerCase() === wanted);
+    if (hit) return { account: hit, value };
+    if (attempt === 0) await sleep(200);
+  }
+  const known = previousAccounts.find((row) => row.email.toLowerCase() === wanted);
+  if (known) return { account: known, value: await listAccounts() };
+  return { account: null, value: await listAccounts() };
 }
 
 function findAgy() {
   const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const candidates = [
     process.env.AGY_PATH,
+    process.env.AGSWITCH_AGY,
     path.join(local, "agy", "bin", "agy.exe"),
     path.join(local, "magpie-agy-cli", "agy.exe"),
     path.join(local, "Programs", "Antigravity", "bin", "agy.exe"),
@@ -212,8 +434,8 @@ function findAgy() {
   }) || "agy";
 }
 
-function runAgyUsage(home) {
-  return new Promise((resolve, reject) => {
+function runAgy(args, home, timeout) {
+  return new Promise((resolve) => {
     const accountHome = path.join(ACCOUNTS_ROOT, home);
     const env = {
       ...process.env,
@@ -224,64 +446,142 @@ function runAgyUsage(home) {
     };
     execFile(
       findAgy(),
-      ["-p", "/usage", "--output-format", "json", "--print-timeout", "60s"],
-      { env, windowsHide: true, timeout: 90_000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8" },
+      args,
+      { env, windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
       (error, stdout, stderr) => {
-        const output = String(stdout ?? "").trim();
-        let report = null;
-        try { report = output ? JSON.parse(output) : null; } catch { }
-        if (report) {
-          resolve(report);
-          return;
-        }
-        const detail = String(stderr ?? "").trim() || output || (error?.message ?? "agy usage 没有输出");
-        reject(new Error(detail.replace(/\s+/g, " ").slice(0, 500)));
+        resolve({
+          code: error ? (typeof error.code === "number" ? error.code : -1) : 0,
+          timedOut: Boolean(error?.killed),
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? ""),
+        });
       },
     );
   });
 }
 
-export function parseUsageReport(report) {
-  if (report?.status !== "SUCCESS" || report?.command?.name !== "usage") {
-    const said = String(report?.error || report?.response || "agy 没有返回用量数据");
-    if (/authentication|sign in|login|unauthenticated/i.test(said)) {
-      throw new Error("该账号需要重新登录，无法读取用量");
+function describeAgyFailure(result, timeout) {
+  if (result.timedOut) return `agy 超过 ${Math.round(timeout / 1000)} 秒没有返回`;
+  const said = String(result.stderr ?? "").trim() || String(result.stdout ?? "").trim();
+  if (!said) return `agy 没有输出（退出码 ${result.code}）`;
+  return said.replace(/\s+/g, " ").slice(0, 400);
+}
+
+async function probeUsage(account, deadline) {
+  const budget = (limit) => Math.max(5_000, Math.min(limit, deadline - Date.now()));
+  const failures = [];
+
+  if (usageSubcommand) {
+    const result = await runAgy(USAGE_ARGS, account.home, budget(USAGE_SUBCOMMAND_TIMEOUT_MS));
+    const report = pickJson(result.stdout);
+    if (report) {
+      usageSubcommand = true;
+      return report;
     }
-    throw new Error(said.replace(/\s+/g, " ").slice(0, 500));
+    const said = `${result.stderr}\n${result.stdout}`;
+    if (/unknown (command|subcommand)|unrecognized|invalid (command|subcommand)|agy\.exe help usage/i.test(said)) {
+      usageSubcommand = false;
+    } else {
+      failures.push(describeAgyFailure(result, USAGE_SUBCOMMAND_TIMEOUT_MS));
+    }
   }
-  const groups = Array.isArray(report.command.data?.groups) ? report.command.data.groups : [];
+
+  if (deadline - Date.now() > 8_000) {
+    const result = await runAgy(PRINT_USAGE_ARGS, account.home, budget(USAGE_PRINT_TIMEOUT_MS));
+    const report = pickJson(result.stdout);
+    if (report) return report;
+    failures.push(describeAgyFailure(result, USAGE_PRINT_TIMEOUT_MS));
+  }
+
+  throw new ProbeError(failures.join("；") || "agy 没有返回用量数据", true);
+}
+
+function fractionOf(bucket) {
+  const remaining = bucket?.remaining;
+  let fraction = bucket?.remainingFraction ?? bucket?.remaining_fraction;
+  if (fraction === undefined) fraction = remaining?.remainingFraction ?? remaining?.remaining_fraction;
+  if (fraction === undefined && remaining?.case === "remainingFraction") fraction = remaining.value;
+  const number = typeof fraction === "number" ? fraction : Number(fraction);
+  return Number.isFinite(number) ? number : Number.NaN;
+}
+
+function normalizePool(pool) {
+  return String(pool || "Quota").replace(/\s+models$/i, "").trim() || "Quota";
+}
+
+function cleanReset(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const stamp = value > 1e12 ? value : value * 1000;
+    const date = new Date(stamp);
+    return date.getFullYear() >= 2000 ? date.toISOString() : null;
+  }
+  const text = String(value).trim();
+  const date = new Date(text);
+  if (Number.isNaN(date.getTime()) || date.getFullYear() < 2000) return null;
+  return date.toISOString();
+}
+
+export function parseUsageReport(report) {
+  if (!report || typeof report !== "object") throw new ProbeError("agy 没有返回用量数据", true);
+  const groups = Array.isArray(report.command?.data?.groups) ? report.command.data.groups : [];
+  const commandName = String(report.command?.name ?? "");
+  if (report.status !== "SUCCESS" || (commandName && commandName !== "usage")) {
+    const said = String(report.error || report.response || "agy 没有返回用量数据");
+    if (/authentication|sign in|login|unauthenticated|invalid_grant|credential|reauth/i.test(said)) {
+      throw new ProbeError("该账号需要重新登录，无法读取用量", false);
+    }
+    throw new ProbeError(said.replace(/\s+/g, " ").slice(0, 500), true);
+  }
+
   const windows = [];
+  const seen = new Map();
   for (const group of groups) {
-    const pool = String(group?.displayName ?? group?.display_name ?? group?.name ?? "Quota")
-      .replace(/\s+models$/i, "").trim();
+    const pool = normalizePool(group?.displayName ?? group?.display_name ?? group?.name);
     for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
       if (bucket?.disabled === true) continue;
-      const remaining = bucket?.remaining;
-      let fraction = bucket?.remainingFraction ?? bucket?.remaining_fraction;
-      if (fraction === undefined) fraction = remaining?.remainingFraction ?? remaining?.remaining_fraction;
-      if (fraction === undefined && remaining?.case === "remainingFraction") fraction = remaining.value;
-      const number = typeof fraction === "number" ? fraction : Number(fraction);
-      if (!Number.isFinite(number) || number < 0 || number > 1) continue;
-      const used = Math.round((1 - number) * 1000) / 10;
+      const fraction = fractionOf(bucket);
+      if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
+      const used = Math.round((1 - fraction) * 1000) / 10;
       const raw = String(bucket?.displayName ?? bucket?.display_name ?? bucket?.name ?? bucket?.bucketId ?? bucket?.id ?? "quota");
-      const label = /5\s*h|5\s*hours?|five[ _-]?hours?|session/i.test(raw)
+      const window = String(bucket?.window ?? bucket?.windowType ?? "").toLowerCase();
+      const label = window === "5h" || window === "five_hour" || /5\s*h|5\s*hours?|five[ _-]?hours?|session/i.test(raw)
         ? "5h"
-        : /7\s*d|7\s*days?|week/i.test(raw) ? "7d" : raw;
-      const reset = bucket?.resetTime ?? bucket?.reset_time ?? null;
-      windows.push({ pool, label, used, resetsAt: reset });
+        : window === "weekly" || window === "7d" || /7\s*d|7\s*days?|week/i.test(raw) ? "7d" : raw;
+      const resetsAt = cleanReset(bucket?.resetTime ?? bucket?.reset_time ?? bucket?.resetTimeSeconds ?? null);
+      const key = `${pool.toLowerCase()}|${label}`;
+      const row = { pool, label, used, resetsAt };
+      const previous = seen.get(key);
+      // The same pool can report the same window twice; keep the tighter one.
+      if (!previous || row.used > previous.used) seen.set(key, row);
     }
   }
-  if (!windows.length) throw new Error("没有可用的 quota 数据");
+  windows.push(...seen.values());
+
+  if (!windows.length) throw new ProbeError("没有可用的 quota 数据", true);
   const five = windows.filter((window) => window.label === "5h");
   const primary = (five.length ? five : windows).slice().sort((a, b) => b.used - a.used)[0];
   return { primary, windows, fetchedAt: new Date().toISOString() };
 }
 
 async function fetchUsage(account) {
-  const report = await runAgyUsage(account.home);
-  const usage = parseUsageReport(report);
-  usageByEmail.set(account.email.toLowerCase(), usage);
-  return usage;
+  const deadline = Date.now() + USAGE_DEADLINE_MS;
+  let lastError = null;
+  for (let attempt = 0; attempt < USAGE_ATTEMPTS; attempt += 1) {
+    if (deadline - Date.now() < 6_000) break;
+    try {
+      const report = await probeUsage(account, deadline);
+      const usage = parseUsageReport(report);
+      usageByEmail.set(account.email.toLowerCase(), usage);
+      return usage;
+    } catch (error) {
+      lastError = error;
+      if (!(error instanceof ProbeError) || !error.retryable) throw error;
+      if (deadline - Date.now() < 15_000) throw error;
+      await sleep(800);
+    }
+  }
+  throw lastError ?? new ProbeError("读取用量失败", true);
 }
 
 function readBody(req) {
@@ -333,15 +633,20 @@ async function switchAccount(email) {
   if (busy) throw new HttpError(409, "另一个切换正在进行，请稍候");
   busy = true;
   try {
-    const value = await listAccounts(true);
-    const target = value.accounts.find((row) => String(row.email).toLowerCase() === email.toLowerCase());
+    const { account: target } = await findAccount(email);
     if (!target) throw new HttpError(400, "没有这个账号");
-    if (value.current && String(value.current.email).toLowerCase() === email.toLowerCase()) {
-      return { ok: true, already: true, message: "已经是当前账号" };
+
+    // Only the running app can tell us it already is the target. The stored
+    // consent line and the shared credential both lag behind account rotation,
+    // and trusting either one made the button silently do nothing.
+    const value = await listAccounts();
+    const live = String(value.current?.live ?? "").toLowerCase();
+    if (live && live === target.email.toLowerCase()) {
+      return { ok: true, already: true, verified: true, email: target.email, live: value.current.live };
     }
 
-    const result = await runPowerShell(["-Email", target.email, "-Json"], 180_000);
-    const parsed = lastJson(result.stdout);
+    const result = await runPowerShell(["-Email", target.email, "-Json"]);
+    const parsed = pickJson(result.stdout);
     if (!parsed) {
       const detail = (result.stderr || result.stdout || "切换脚本没有输出").trim().slice(0, 2000);
       throw new HttpError(500, `切换失败：${detail}`);
@@ -354,6 +659,12 @@ async function switchAccount(email) {
   } finally {
     busy = false;
   }
+}
+
+async function probeAccountUsage(email) {
+  const { account } = await findAccount(email);
+  if (!account) throw new HttpError(400, "没有这个账号");
+  return fetchUsage(account);
 }
 
 async function handle(req, res, port) {
@@ -412,22 +723,24 @@ async function handle(req, res, port) {
     return json(req, res, 200, { ok: true, email, tags: tagsFor(email) });
   }
   if (url.pathname === "/api/usage" && req.method === "POST") {
-    if (usageBusy) throw new HttpError(409, "另一个用量读取正在进行，请稍候");
-    usageBusy = true;
+    const body = await readBody(req);
+    const email = String(body.email ?? "").trim();
+    if (!email) throw new HttpError(400, "缺少账号");
+    const key = email.toLowerCase();
+    let pending = usageInFlight.get(key);
+    if (!pending) {
+      if (usageInFlight.size >= USAGE_CONCURRENCY) {
+        throw new HttpError(429, "另一个用量读取正在进行，请稍候");
+      }
+      pending = probeAccountUsage(email).finally(() => usageInFlight.delete(key));
+      usageInFlight.set(key, pending);
+    }
     try {
-      const body = await readBody(req);
-      const email = String(body.email ?? "").trim();
-      if (!email) throw new HttpError(400, "缺少账号");
-      const value = await listAccounts(true);
-      const target = value.accounts.find((row) => row.email.toLowerCase() === email.toLowerCase());
-      if (!target) throw new HttpError(400, "没有这个账号");
-      const usage = await fetchUsage(target);
+      const usage = await pending;
       return json(req, res, 200, { ok: true, usage });
     } catch (error) {
       if (error instanceof HttpError) throw error;
       throw new HttpError(502, error?.message || "读取用量失败");
-    } finally {
-      usageBusy = false;
     }
   }
   if (url.pathname === "/api/switch" && req.method === "POST") {

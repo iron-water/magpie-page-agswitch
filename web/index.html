@@ -50,6 +50,7 @@
   h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: .01em; }
   .current { color: var(--muted); margin: 0 0 16px; min-height: 1.5em; }
   .current b { color: var(--fg); font-weight: 500; }
+  .current span { color: var(--muted); }
   .toolbar { display: flex; gap: 8px; }
   button {
     font: inherit;
@@ -108,6 +109,7 @@
   }
   .chip:hover { border-color: var(--muted); }
   .chip.usage.ready { color: var(--accent); border-color: var(--accent); }
+  .chip.usage.busy { color: var(--accent); border-color: var(--accent); }
   .chip.pro.free { color: var(--muted); }
   .chip.pro.paid { color: #b45309; border-color: #b45309; }
   .chip.on[data-tag="disabled"] { color: var(--danger); border-color: var(--danger); }
@@ -116,6 +118,16 @@
   .row.current .tag { color: var(--accent); }
   .empty { color: var(--muted); padding: 18px 2px; }
   .error { color: var(--danger); white-space: pre-wrap; padding: 12px 0; }
+  .notice {
+    color: var(--fg);
+    background: color-mix(in srgb, #f59e0b 16%, transparent);
+    border: 1px solid color-mix(in srgb, #f59e0b 48%, var(--line));
+    border-radius: 8px;
+    padding: 8px 11px;
+    margin: 0 0 12px;
+    white-space: pre-wrap;
+  }
+  .notice[hidden] { display: none; }
   #overlay {
     position: fixed; inset: 0;
     background: color-mix(in srgb, var(--bg) 72%, transparent);
@@ -158,6 +170,7 @@
     <div class="toolbar"><button id="refresh" type="button">刷新</button></div>
   </header>
   <p class="current" id="current">读取中…</p>
+  <div class="notice" id="notice" hidden></div>
   <div class="list" id="list"></div>
   <div class="error" id="error" hidden></div>
 </main>
@@ -184,6 +197,7 @@ const TOKEN = "__AGSWITCH_TOKEN__";
 const listEl = document.getElementById("list");
 const currentEl = document.getElementById("current");
 const errorEl = document.getElementById("error");
+const noticeEl = document.getElementById("notice");
 const overlay = document.getElementById("overlay");
 const overlayText = document.getElementById("overlay-text");
 const confirmEl = document.getElementById("confirm");
@@ -193,7 +207,7 @@ const confirmCancel = document.getElementById("confirm-cancel");
 let busy = false;
 let pending = null;
 let state = null;
-let usageBusy = false;
+const usageBusy = new Set();
 
 const theme = new URLSearchParams(location.search).get("theme");
 if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
@@ -214,12 +228,34 @@ async function api(path, init = {}) {
   return body;
 }
 
+function showError(message) {
+  errorEl.hidden = !message;
+  errorEl.textContent = message || "";
+}
+
+function showNotice(message) {
+  noticeEl.hidden = !message;
+  noticeEl.textContent = message || "";
+}
+
 function render(data) {
   state = data;
-  errorEl.hidden = true;
   const current = data.current ? data.current.email : "";
-  currentEl.innerHTML = current ? `当前桌面账号：<b></b>` : "当前桌面账号：未登录";
-  if (current) currentEl.querySelector("b").textContent = current;
+  const confirmed = data.current ? data.current.source === "live" : false;
+  currentEl.textContent = "";
+  if (current) {
+    currentEl.append(confirmed ? "当前桌面账号：" : "上次登录账号：");
+    const email = document.createElement("b");
+    email.textContent = current;
+    currentEl.appendChild(email);
+    if (!confirmed) {
+      const note = document.createElement("span");
+      note.textContent = "（Antigravity 未运行，未能确认）";
+      currentEl.appendChild(note);
+    }
+  } else {
+    currentEl.textContent = "当前桌面账号：未登录";
+  }
 
   listEl.textContent = "";
   if (!data.accounts.length) {
@@ -231,8 +267,9 @@ function render(data) {
   }
 
   for (const account of data.accounts) {
+    const isCurrent = confirmed && account.email === current;
     const row = document.createElement("div");
-    row.className = "row" + (account.email === current ? " current" : "");
+    row.className = "row" + (isCurrent ? " current" : "");
 
     const body = document.createElement("div");
     body.className = "account-body";
@@ -246,19 +283,22 @@ function render(data) {
     chips.className = "chips";
     const active = account.tags || { pro: "free", disabled: false };
 
+    const probing = usageBusy.has(account.email);
     const usageChip = document.createElement("button");
     usageChip.type = "button";
-    usageChip.className = "chip usage" + (account.usage ? " ready" : "");
-    usageChip.textContent = usageLabel(account.usage);
+    usageChip.className = "chip usage"
+      + (probing ? " busy" : account.usage ? " ready" : "");
+    usageChip.textContent = probing ? "读取中…" : usageLabel(account.usage);
     usageChip.title = usageTitle(account.usage);
-    usageChip.addEventListener("click", () => fetchUsage(account.email, usageChip));
+    usageChip.disabled = probing;
+    usageChip.addEventListener("click", () => fetchUsage(account.email));
     chips.appendChild(usageChip);
 
     const proChip = document.createElement("button");
     proChip.type = "button";
     proChip.className = "chip pro " + (active.pro === "paid" ? "paid" : "free");
     proChip.textContent = active.pro === "paid" ? "付费 Pro" : "免费 Pro";
-    proChip.addEventListener("click", () => toggleTag(account.email, "pro", proChip));
+    proChip.addEventListener("click", () => toggleTag(account.email, "pro"));
     chips.appendChild(proChip);
 
     const disabledChip = document.createElement("button");
@@ -266,14 +306,16 @@ function render(data) {
     disabledChip.className = "chip" + (active.disabled ? " on" : "");
     disabledChip.dataset.tag = "disabled";
     disabledChip.textContent = "已禁用";
-    disabledChip.addEventListener("click", () => toggleTag(account.email, "disabled", disabledChip));
+    disabledChip.addEventListener("click", () => toggleTag(account.email, "disabled"));
     chips.appendChild(disabledChip);
 
     body.appendChild(chips);
-    if (account.usage?.windows?.length) body.appendChild(usageDetails(account.usage));
+    if (account.usage && account.usage.windows && account.usage.windows.length) {
+      body.appendChild(usageDetails(account.usage));
+    }
     row.appendChild(body);
 
-    if (account.email === current) {
+    if (isCurrent) {
       const tag = document.createElement("span");
       tag.className = "tag";
       tag.textContent = "当前";
@@ -293,20 +335,34 @@ function render(data) {
 async function load() {
   try {
     render(await api("/api/accounts"));
+    showError("");
   } catch (error) {
-    errorEl.hidden = false;
-    errorEl.textContent = error.message;
+    showError(error.message);
+  }
+}
+
+async function refresh() {
+  try {
+    render(await api("/api/refresh", { method: "POST" }));
+    showError("");
+  } catch (error) {
+    showError(error.message);
   }
 }
 
 function usageLabel(usage) {
-  if (!usage?.windows?.length) return "用量";
+  if (!usage || !usage.windows || !usage.windows.length) return "用量";
   return `用量 · ${usage.windows.length} 槽`;
 }
 
 function usageTitle(usage) {
-  if (!usage?.windows?.length) return "点击读取当前时段用量";
-  return usage.windows.map((window) => `${normalizePool(window.pool)} ${window.label}: ${window.used}%`).join(" · ");
+  if (!usage || !usage.windows || !usage.windows.length) return "点击读取当前时段用量";
+  const parts = usage.windows.map((window) => `${normalizePool(window.pool)} ${window.label}: ${window.used}%`);
+  const at = usage.fetchedAt ? new Date(usage.fetchedAt) : null;
+  if (at && !Number.isNaN(at.getTime())) {
+    parts.push(`读取于 ${at.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`);
+  }
+  return parts.join(" · ");
 }
 
 function normalizePool(pool) {
@@ -363,12 +419,11 @@ function usageDetails(usage) {
   return box;
 }
 
-async function fetchUsage(email, chip) {
-  if (busy || usageBusy || !state) return;
-  usageBusy = true;
-  chip.disabled = true;
-  chip.textContent = "读取中…";
-  errorEl.hidden = true;
+async function fetchUsage(email) {
+  if (busy || usageBusy.has(email) || !state) return;
+  usageBusy.add(email);
+  showError("");
+  render(state);
   try {
     const result = await api("/api/usage", {
       method: "POST",
@@ -376,23 +431,17 @@ async function fetchUsage(email, chip) {
     });
     const account = state.accounts.find((row) => row.email === email);
     if (account) account.usage = result.usage;
-    render(state);
   } catch (error) {
-    errorEl.hidden = false;
-    errorEl.textContent = error.message;
-    const account = state.accounts.find((row) => row.email === email);
-    chip.textContent = usageLabel(account?.usage);
-    chip.title = usageTitle(account?.usage);
-    chip.disabled = false;
+    showError(`${email}：${error.message}`);
   } finally {
-    usageBusy = false;
+    usageBusy.delete(email);
+    render(state);
   }
 }
 
-async function toggleTag(email, tag, chip) {
+async function toggleTag(email, tag) {
   if (busy || !state) return;
-  chip.disabled = true;
-  errorEl.hidden = true;
+  showError("");
   try {
     const result = await api("/api/tags", {
       method: "POST",
@@ -402,9 +451,7 @@ async function toggleTag(email, tag, chip) {
     if (account) account.tags = result.tags;
     render(state);
   } catch (error) {
-    errorEl.hidden = false;
-    errorEl.textContent = error.message;
-    chip.disabled = false;
+    showError(error.message);
   }
 }
 
@@ -431,26 +478,31 @@ async function doSwitch(email, button) {
   if (busy) return;
   busy = true;
   button.disabled = true;
-  errorEl.hidden = true;
+  showError("");
+  showNotice("");
   overlayText.textContent = `正在切换到 ${email} 并重启…`;
   overlay.hidden = false;
   try {
     const result = await api("/api/switch", { method: "POST", body: JSON.stringify({ email }) });
-    overlayText.textContent = result.already ? "已经是当前账号" : "切换完成";
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    if (result.already) {
+      showNotice("已经是当前账号，无需切换。");
+    } else if (result.verified === false) {
+      showNotice(result.warning
+        || "凭据已写入并重启了 Antigravity，但未能确认它登录的是这个账号，请核对应用里的账号。");
+    } else {
+      showNotice(`已切换到 ${result.email || email}，Antigravity 报告的登录账号一致。`);
+    }
   } catch (error) {
-    overlay.hidden = true;
-    errorEl.hidden = false;
-    errorEl.textContent = error.message;
+    showError(error.message);
   } finally {
     busy = false;
     button.disabled = false;
     overlay.hidden = true;
-    load();
+    await load();
   }
 }
 
-document.getElementById("refresh").addEventListener("click", load);
+document.getElementById("refresh").addEventListener("click", refresh);
 load();
 </script>
 </body>
