@@ -1,14 +1,19 @@
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findAgy } from "./server/agy.mjs";
+import { pickJson, readUsage } from "./server/usage.mjs";
+
+// Server tests read the parser through this module.
+export { parseUsageReport, pickJson } from "./server/usage.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const switchScript = path.join(here, "server", "switch.ps1");
+const screenshotScript = path.join(here, "server", "screenshot.ps1");
 const uiFile = path.join(here, "web", "index.html");
 const powershell = process.env.SystemRoot
   ? path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
@@ -24,16 +29,15 @@ const APP_STORAGE = process.env.AGSWITCH_APP_STORAGE
 const DAEMON_ROOT = process.env.AGSWITCH_DAEMON
   || path.join(os.homedir(), ".gemini", "antigravity", "daemon");
 
-// agy's usage command is a plain quota read. The older print-mode form runs a
-// full agent turn, so it is only a fallback: it is slower and its output can
-// carry extra lines that are not JSON.
-const USAGE_ARGS = ["usage", "--json"];
-const PRINT_USAGE_ARGS = ["-p", "/usage", "--output-format", "json", "--print-timeout", "60s"];
-const USAGE_DEADLINE_MS = 150_000;
-const USAGE_SUBCOMMAND_TIMEOUT_MS = 45_000;
-const USAGE_PRINT_TIMEOUT_MS = 90_000;
-const USAGE_ATTEMPTS = 2;
-const USAGE_CONCURRENCY = 2;
+// What the toolbar's 「打开网页」 button hands the OS. Any https link works; this
+// one is the account's own page, which is what the button is for.
+const OPEN_URL = process.env.AGSWITCH_OPEN_URL || "https://myaccount.google.com/";
+
+// One read at a time is what the plugin is: agy takes 5–20 seconds to answer.
+const USAGE_TIMEOUT_MS = Number(process.env.AGSWITCH_USAGE_TIMEOUT_MS) || 60_000;
+// A hiccup worth one more try inside a read: both come back in a second or two,
+// so a second call costs little. A timeout already spent the whole budget.
+const QUICK_RETRY = new Set(["network", "empty"]);
 const ACCOUNT_CACHE_MS = 2000;
 
 let OWN = new Set();
@@ -42,23 +46,16 @@ let cache = null;
 let busy = false;
 let tags = {};
 let savingTags = Promise.resolve();
+// email -> the usage read for that email, the way the page shows it.
 let usageByEmail = new Map();
 const usageInFlight = new Map();
 let previousAccounts = [];
-let usageSubcommand = true;
 
 class HttpError extends Error {
   constructor(status, message, detail) {
     super(message);
     this.status = status;
     this.detail = detail;
-  }
-}
-
-class ProbeError extends Error {
-  constructor(message, retryable) {
-    super(message);
-    this.retryable = retryable === true;
   }
 }
 
@@ -105,38 +102,44 @@ function runPowerShell(args, timeout = 240_000) {
   });
 }
 
-// agy and PowerShell both add their own lines around a JSON payload (banners,
-// update notices, MCP warnings). Read the last JSON object instead of insisting
-// that the whole stream is one document, otherwise a single stray line turns a
-// good answer into "no output".
-export function pickJson(text) {
-  const raw = String(text ?? "").trim();
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    // not one document; look for the last line that is
-  }
-  const lines = raw.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i].trim();
-    if (!line.startsWith("{") || !line.endsWith("}")) continue;
-    try {
-      return JSON.parse(line);
-    } catch {
-      // keep looking
-    }
-  }
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    try {
-      return JSON.parse(raw.slice(start, end + 1));
-    } catch {
-      // nothing usable
-    }
-  }
-  return null;
+// Handed to the OS rather than fetched by the page: this is the button that
+// opens the link in whatever program handles https on this machine (Windows
+// asks to pick one when nothing is set). rundll32 returns at once, so the page
+// is not left waiting for a browser it cannot see.
+function openHttps(url) {
+  return new Promise((resolve) => {
+    execFile(
+      path.join(process.env.SystemRoot || "C:\\Windows", "System32", "rundll32.exe"),
+      ["url.dll,FileProtocolHandler", url],
+      { windowsHide: true, timeout: 15_000, encoding: "utf8" },
+      (error, stdout, stderr) => {
+        resolve({
+          ok: !error,
+          message: error ? String(stderr || stdout || error.message).trim().slice(0, 300) : "",
+        });
+      },
+    );
+  });
+}
+
+// The page's own window, saved as a PNG in the user's Downloads folder.
+function takeScreenshot() {
+  return new Promise((resolve) => {
+    execFile(
+      powershell,
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", screenshotScript, "-DelayMs", "350"],
+      { windowsHide: true, timeout: 30_000, maxBuffer: 1024 * 1024, encoding: "utf8" },
+      (error, stdout, stderr) => {
+        const saved = pickJson(stdout);
+        if (saved?.ok && saved.path) {
+          resolve({ ok: true, path: String(saved.path) });
+          return;
+        }
+        const said = String(stderr || stdout || error?.message || "截图没有输出").trim();
+        resolve({ ok: false, message: said.replace(/\s+/g, " ").slice(0, 400) });
+      },
+    );
+  });
 }
 
 async function loadTags() {
@@ -172,13 +175,17 @@ function tagsFor(email) {
   };
 }
 
+function usageFor(email) {
+  return usageByEmail.get(String(email ?? "").trim().toLowerCase()) || null;
+}
+
 function withTags(value) {
   return {
     ...value,
     accounts: value.accounts.map((account) => ({
       ...account,
       tags: tagsFor(account.email),
-      usage: usageByEmail.get(account.email.toLowerCase()) || null,
+      usage: usageFor(account.email),
     })),
   };
 }
@@ -420,170 +427,57 @@ async function findAccount(email) {
   return { account: null, value: await listAccounts() };
 }
 
-function findAgy() {
-  const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-  const candidates = [
-    process.env.AGY_PATH,
-    process.env.AGSWITCH_AGY,
-    path.join(local, "agy", "bin", "agy.exe"),
-    path.join(local, "magpie-agy-cli", "agy.exe"),
-    path.join(local, "Programs", "Antigravity", "bin", "agy.exe"),
-  ].filter(Boolean);
-  return candidates.find((candidate) => {
-    try { return fs.existsSync(candidate); } catch { return false; }
-  }) || "agy";
+// ===== usage ================================================================
+//
+// A reading belongs to an account: the row's button asks for that account, the
+// service reads it once, and two asks for the same account share the run.
+
+function failureOf(error) {
+  return {
+    kind: String(error?.kind || "error"),
+    message: String(error?.message || "读取用量失败"),
+    ...(error?.detail ? { detail: String(error.detail) } : {}),
+    ...(error?.link ? { link: String(error.link) } : {}),
+  };
 }
 
-function runAgy(args, home, timeout) {
-  return new Promise((resolve) => {
-    const accountHome = path.join(ACCOUNTS_ROOT, home);
-    const env = {
-      ...process.env,
-      HOME: accountHome,
-      USERPROFILE: accountHome,
-      SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-    };
-    execFile(
-      findAgy(),
-      args,
-      { env, windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
-      (error, stdout, stderr) => {
-        resolve({
-          code: error ? (typeof error.code === "number" ? error.code : -1) : 0,
-          timedOut: Boolean(error?.killed),
-          stdout: String(stdout ?? ""),
-          stderr: String(stderr ?? ""),
-        });
-      },
-    );
-  });
-}
-
-function describeAgyFailure(result, timeout) {
-  if (result.timedOut) return `agy 超过 ${Math.round(timeout / 1000)} 秒没有返回`;
-  const said = String(result.stderr ?? "").trim() || String(result.stdout ?? "").trim();
-  if (!said) return `agy 没有输出（退出码 ${result.code}）`;
-  return said.replace(/\s+/g, " ").slice(0, 400);
-}
-
-async function probeUsage(account, deadline) {
-  const budget = (limit) => Math.max(5_000, Math.min(limit, deadline - Date.now()));
-  const failures = [];
-
-  if (usageSubcommand) {
-    const result = await runAgy(USAGE_ARGS, account.home, budget(USAGE_SUBCOMMAND_TIMEOUT_MS));
-    const report = pickJson(result.stdout);
-    if (report) {
-      usageSubcommand = true;
-      return report;
+// readOne reads one account's quota and keeps it for the page. A refusal is an
+// answer too: it is handed back, not swallowed into a 500.
+function readOne(account) {
+  const key = account.email.toLowerCase();
+  const pending = usageInFlight.get(key);
+  if (pending) return pending;
+  const job = (async () => {
+    const agy = findAgy();
+    if (!agy) {
+      return { failure: { kind: "noAgy", message: "没有找到 agy（Antigravity CLI），装好它再读用量。" } };
     }
-    const said = `${result.stderr}\n${result.stdout}`;
-    if (/unknown (command|subcommand)|unrecognized|invalid (command|subcommand)|agy\.exe help usage/i.test(said)) {
-      usageSubcommand = false;
-    } else {
-      failures.push(describeAgyFailure(result, USAGE_SUBCOMMAND_TIMEOUT_MS));
+    let last = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const usage = await readUsage({ file: agy, home: path.join(ACCOUNTS_ROOT, account.home), timeoutMs: USAGE_TIMEOUT_MS });
+        usageByEmail.set(key, usage);
+        return { usage };
+      } catch (error) {
+        last = error;
+        // agy's own request can be dropped for a moment; a refusal by Google is
+        // final and is not tried again
+        if (!QUICK_RETRY.has(String(error?.kind)) || attempt === 1) break;
+        await sleep(900);
+      }
     }
-  }
-
-  if (deadline - Date.now() > 8_000) {
-    const result = await runAgy(PRINT_USAGE_ARGS, account.home, budget(USAGE_PRINT_TIMEOUT_MS));
-    const report = pickJson(result.stdout);
-    if (report) return report;
-    failures.push(describeAgyFailure(result, USAGE_PRINT_TIMEOUT_MS));
-  }
-
-  throw new ProbeError(failures.join("；") || "agy 没有返回用量数据", true);
+    return { failure: failureOf(last) };
+  })().finally(() => usageInFlight.delete(key));
+  usageInFlight.set(key, job);
+  return job;
 }
 
-function fractionOf(bucket) {
-  const remaining = bucket?.remaining;
-  let fraction = bucket?.remainingFraction ?? bucket?.remaining_fraction;
-  if (fraction === undefined) fraction = remaining?.remainingFraction ?? remaining?.remaining_fraction;
-  if (fraction === undefined && remaining?.case === "remainingFraction") fraction = remaining.value;
-  const number = typeof fraction === "number" ? fraction : Number(fraction);
-  return Number.isFinite(number) ? number : Number.NaN;
+// Reading one account on demand (the row's own button, and test/smoke.mjs).
+async function probeAccountUsage(email) {
+  const { account } = await findAccount(email);
+  if (!account) throw new HttpError(400, "没有这个账号");
+  return readOne(account);
 }
-
-function normalizePool(pool) {
-  return String(pool || "Quota").replace(/\s+models$/i, "").trim() || "Quota";
-}
-
-function cleanReset(value) {
-  if (value === null || value === undefined || value === "") return null;
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const stamp = value > 1e12 ? value : value * 1000;
-    const date = new Date(stamp);
-    return date.getFullYear() >= 2000 ? date.toISOString() : null;
-  }
-  const text = String(value).trim();
-  const date = new Date(text);
-  if (Number.isNaN(date.getTime()) || date.getFullYear() < 2000) return null;
-  return date.toISOString();
-}
-
-export function parseUsageReport(report) {
-  if (!report || typeof report !== "object") throw new ProbeError("agy 没有返回用量数据", true);
-  const groups = Array.isArray(report.command?.data?.groups) ? report.command.data.groups : [];
-  const commandName = String(report.command?.name ?? "");
-  if (report.status !== "SUCCESS" || (commandName && commandName !== "usage")) {
-    const said = String(report.error || report.response || "agy 没有返回用量数据");
-    if (/authentication|sign in|login|unauthenticated|invalid_grant|credential|reauth/i.test(said)) {
-      throw new ProbeError("该账号需要重新登录，无法读取用量", false);
-    }
-    throw new ProbeError(said.replace(/\s+/g, " ").slice(0, 500), true);
-  }
-
-  const windows = [];
-  const seen = new Map();
-  for (const group of groups) {
-    const pool = normalizePool(group?.displayName ?? group?.display_name ?? group?.name);
-    for (const bucket of Array.isArray(group?.buckets) ? group.buckets : []) {
-      if (bucket?.disabled === true) continue;
-      const fraction = fractionOf(bucket);
-      if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
-      const used = Math.round((1 - fraction) * 1000) / 10;
-      const raw = String(bucket?.displayName ?? bucket?.display_name ?? bucket?.name ?? bucket?.bucketId ?? bucket?.id ?? "quota");
-      const window = String(bucket?.window ?? bucket?.windowType ?? "").toLowerCase();
-      const label = window === "5h" || window === "five_hour" || /5\s*h|5\s*hours?|five[ _-]?hours?|session/i.test(raw)
-        ? "5h"
-        : window === "weekly" || window === "7d" || /7\s*d|7\s*days?|week/i.test(raw) ? "7d" : raw;
-      const resetsAt = cleanReset(bucket?.resetTime ?? bucket?.reset_time ?? bucket?.resetTimeSeconds ?? null);
-      const key = `${pool.toLowerCase()}|${label}`;
-      const row = { pool, label, used, resetsAt };
-      const previous = seen.get(key);
-      // The same pool can report the same window twice; keep the tighter one.
-      if (!previous || row.used > previous.used) seen.set(key, row);
-    }
-  }
-  windows.push(...seen.values());
-
-  if (!windows.length) throw new ProbeError("没有可用的 quota 数据", true);
-  const five = windows.filter((window) => window.label === "5h");
-  const primary = (five.length ? five : windows).slice().sort((a, b) => b.used - a.used)[0];
-  return { primary, windows, fetchedAt: new Date().toISOString() };
-}
-
-async function fetchUsage(account) {
-  const deadline = Date.now() + USAGE_DEADLINE_MS;
-  let lastError = null;
-  for (let attempt = 0; attempt < USAGE_ATTEMPTS; attempt += 1) {
-    if (deadline - Date.now() < 6_000) break;
-    try {
-      const report = await probeUsage(account, deadline);
-      const usage = parseUsageReport(report);
-      usageByEmail.set(account.email.toLowerCase(), usage);
-      return usage;
-    } catch (error) {
-      lastError = error;
-      if (!(error instanceof ProbeError) || !error.retryable) throw error;
-      if (deadline - Date.now() < 15_000) throw error;
-      await sleep(800);
-    }
-  }
-  throw lastError ?? new ProbeError("读取用量失败", true);
-}
-
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -661,12 +555,6 @@ async function switchAccount(email) {
   }
 }
 
-async function probeAccountUsage(email) {
-  const { account } = await findAccount(email);
-  if (!account) throw new HttpError(400, "没有这个账号");
-  return fetchUsage(account);
-}
-
 async function handle(req, res, port) {
   if (!hostAllowed(req, port)) {
     return json(req, res, 403, { ok: false, message: "forbidden host" });
@@ -726,22 +614,20 @@ async function handle(req, res, port) {
     const body = await readBody(req);
     const email = String(body.email ?? "").trim();
     if (!email) throw new HttpError(400, "缺少账号");
-    const key = email.toLowerCase();
-    let pending = usageInFlight.get(key);
-    if (!pending) {
-      if (usageInFlight.size >= USAGE_CONCURRENCY) {
-        throw new HttpError(429, "另一个用量读取正在进行，请稍候");
-      }
-      pending = probeAccountUsage(email).finally(() => usageInFlight.delete(key));
-      usageInFlight.set(key, pending);
-    }
-    try {
-      const usage = await pending;
-      return json(req, res, 200, { ok: true, usage });
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(502, error?.message || "读取用量失败");
-    }
+    const entry = await probeAccountUsage(email);
+    if (entry.usage) return json(req, res, 200, { ok: true, usage: entry.usage });
+    // One Chinese line, not the page agy printed: the page shows this as it is.
+    throw new HttpError(502, entry.failure.message, { kind: entry.failure.kind, ...(entry.failure.link ? { link: entry.failure.link } : {}) });
+  }
+  if (url.pathname === "/api/open" && req.method === "POST") {
+    const opened = await openHttps(OPEN_URL);
+    if (!opened.ok) throw new HttpError(500, `没能交给系统的 https 处理程序：${opened.message || "未知错误"}`);
+    return json(req, res, 200, { ok: true, url: OPEN_URL });
+  }
+  if (url.pathname === "/api/screenshot" && req.method === "POST") {
+    const shot = await takeScreenshot();
+    if (!shot.ok) throw new HttpError(500, shot.message || "截图失败");
+    return json(req, res, 200, { ok: true, path: shot.path });
   }
   if (url.pathname === "/api/switch" && req.method === "POST") {
     const body = await readBody(req);

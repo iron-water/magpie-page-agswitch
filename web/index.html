@@ -167,7 +167,12 @@
 <main>
   <header>
     <h1>Antigravity 账号</h1>
-    <div class="toolbar"><button id="refresh" type="button">刷新</button></div>
+    <div class="toolbar">
+      <button id="open-page" type="button">打开网页</button>
+      <button id="mask" type="button">打码</button>
+      <button id="shot" type="button">截图</button>
+      <button id="refresh" type="button">刷新</button>
+    </div>
   </header>
   <p class="current" id="current">读取中…</p>
   <div class="notice" id="notice" hidden></div>
@@ -204,10 +209,38 @@ const confirmEl = document.getElementById("confirm");
 const confirmText = document.getElementById("confirm-text");
 const confirmOk = document.getElementById("confirm-ok");
 const confirmCancel = document.getElementById("confirm-cancel");
+const openPageButton = document.getElementById("open-page");
+const maskButton = document.getElementById("mask");
+const shotButton = document.getElementById("shot");
 let busy = false;
 let pending = null;
 let state = null;
 const usageBusy = new Set();
+
+// 打码: account names shown as a•••t@gmail.com, and kept that way across
+// reloads so a screenshot taken later is still masked.
+let masked = false;
+try { masked = localStorage.getItem("agswitch.mask") === "1"; } catch { }
+
+function maskEmail(value) {
+  const text = String(value ?? "");
+  const at = text.indexOf("@");
+  if (at <= 0) return text;
+  const name = text.slice(0, at);
+  const domain = text.slice(at);
+  if (name.length <= 2) return `${name.slice(0, 1)}•••${domain}`;
+  return `${name.slice(0, 2)}•••${name.slice(-1)}${domain}`;
+}
+
+function displayEmail(value) {
+  return masked ? maskEmail(value) : String(value ?? "");
+}
+
+function renderMask() {
+  maskButton.className = masked ? "primary" : "";
+  maskButton.textContent = masked ? "已打码" : "打码";
+  maskButton.title = masked ? "账号名已码住，点一下恢复" : "把账号名码成 a•••t@gmail.com";
+}
 
 const theme = new URLSearchParams(location.search).get("theme");
 if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
@@ -246,7 +279,7 @@ function render(data) {
   if (current) {
     currentEl.append(confirmed ? "当前桌面账号：" : "上次登录账号：");
     const email = document.createElement("b");
-    email.textContent = current;
+    email.textContent = displayEmail(current);
     currentEl.appendChild(email);
     if (!confirmed) {
       const note = document.createElement("span");
@@ -276,7 +309,7 @@ function render(data) {
 
     const email = document.createElement("div");
     email.className = "email";
-    email.textContent = account.email;
+    email.textContent = displayEmail(account.email);
     body.appendChild(email);
 
     const chips = document.createElement("div");
@@ -458,7 +491,7 @@ async function toggleTag(email, tag) {
 function askSwitch(email, button) {
   if (busy) return;
   pending = { email, button };
-  confirmText.textContent = `切换到 ${email}？Antigravity 会关闭并重新打开，未保存的内容请先保存。`;
+  confirmText.textContent = `切换到 ${displayEmail(email)}？Antigravity 会关闭并重新打开，未保存的内容请先保存。`;
   confirmEl.hidden = false;
 }
 
@@ -503,6 +536,46 @@ async function doSwitch(email, button) {
 }
 
 document.getElementById("refresh").addEventListener("click", refresh);
+
+// 打开网页: the service hands the link to the OS, so it opens in whatever
+// program handles https on this machine (Windows asks which one when nothing
+// is set).
+openPageButton.addEventListener("click", async () => {
+  showError("");
+  try {
+    const result = await api("/api/open", { method: "POST" });
+    showNotice(`已交给系统的 https 处理程序打开：${result.url}`);
+  } catch (error) {
+    showError(error.message);
+  }
+});
+
+// 打码: one click masks every account name on the page, including in a
+// screenshot taken afterwards.
+maskButton.addEventListener("click", () => {
+  masked = !masked;
+  try { localStorage.setItem("agswitch.mask", masked ? "1" : "0"); } catch { }
+  renderMask();
+  if (state) render(state);
+});
+
+// 截图: the service photographs the window holding this page and saves it in
+// the user's Downloads folder.
+shotButton.addEventListener("click", async () => {
+  if (shotButton.disabled) return;
+  shotButton.disabled = true;
+  showError("");
+  try {
+    const result = await api("/api/screenshot", { method: "POST" });
+    showNotice(`截图已保存：${result.path}`);
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    shotButton.disabled = false;
+  }
+});
+
+renderMask();
 load();
 </script>
 </body>
