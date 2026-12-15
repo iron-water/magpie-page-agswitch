@@ -29,7 +29,14 @@ $script:UserHome = if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $HOME }
 $script:LocalAppData = if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { Join-Path $script:UserHome 'AppData\Local' } else { $env:LOCALAPPDATA }
 $script:RoamingAppData = if ([string]::IsNullOrWhiteSpace($env:APPDATA)) { Join-Path $script:UserHome 'AppData\Roaming' } else { $env:APPDATA }
 
-$script:AccountsRoot = Get-EnvOr 'AGSWITCH_ACCOUNTS_ROOT' (Join-Path $script:UserHome '.local\state\magpie-agy-bridge\accounts')
+$script:AccountsRoot = Get-EnvOr 'AGSWITCH_ACCOUNTS_ROOT' ''
+if ([string]::IsNullOrWhiteSpace($script:AccountsRoot)) {
+  $newRoot = Join-Path $script:UserHome '.local\state\agy-bridge\accounts'
+  $oldRoot = Join-Path $script:UserHome '.local\state\magpie-agy-bridge\accounts'
+  if (Test-Path -LiteralPath $newRoot) { $script:AccountsRoot = $newRoot }
+  elseif (Test-Path -LiteralPath $oldRoot) { $script:AccountsRoot = $oldRoot }
+  else { $script:AccountsRoot = $newRoot }
+}
 $script:CredTarget = Get-EnvOr 'AGSWITCH_CRED_TARGET' 'gemini:antigravity'
 $script:CredUser = Get-EnvOr 'AGSWITCH_CRED_USER' 'antigravity'
 $script:AppStorage = Get-EnvOr 'AGSWITCH_APP_STORAGE' (Join-Path $script:RoamingAppData 'Antigravity\app_storage.json')

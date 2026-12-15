@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -14,6 +15,7 @@ export { parseUsageReport, pickJson } from "./server/usage.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const switchScript = path.join(here, "server", "switch.ps1");
 const screenshotScript = path.join(here, "server", "screenshot.ps1");
+const browsersScript = path.join(here, "server", "browsers.ps1");
 const uiFile = path.join(here, "web", "index.html");
 const powershell = process.env.SystemRoot
   ? path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
@@ -22,16 +24,22 @@ const powershell = process.env.SystemRoot
 const TOKEN = randomBytes(24).toString("hex");
 const CONFIG_ROOT = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
 const TAGS_FILE = path.join(CONFIG_ROOT, "magpie", "page-agswitch-tags.json");
-const ACCOUNTS_ROOT = process.env.AGSWITCH_ACCOUNTS_ROOT
-  || path.join(os.homedir(), ".local", "state", "magpie-agy-bridge", "accounts");
+const ACCOUNTS_ROOT_OVERRIDE = process.env.AGSWITCH_ACCOUNTS_ROOT || "";
+const ACCOUNTS_ROOTS = [
+  path.join(os.homedir(), ".local", "state", "agy-bridge", "accounts"),
+  path.join(os.homedir(), ".local", "state", "magpie-agy-bridge", "accounts"),
+];
+function accountsRoot() {
+  if (ACCOUNTS_ROOT_OVERRIDE) return ACCOUNTS_ROOT_OVERRIDE;
+  for (const dir of ACCOUNTS_ROOTS) {
+    try { if (fs.existsSync(dir)) return dir; } catch { }
+  }
+  return ACCOUNTS_ROOTS[0];
+}
 const APP_STORAGE = process.env.AGSWITCH_APP_STORAGE
   || path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Antigravity", "app_storage.json");
 const DAEMON_ROOT = process.env.AGSWITCH_DAEMON
   || path.join(os.homedir(), ".gemini", "antigravity", "daemon");
-
-// What the toolbar's 「打开网页」 button hands the OS. Any https link works; this
-// one is the account's own page, which is what the button is for.
-const OPEN_URL = process.env.AGSWITCH_OPEN_URL || "https://myaccount.google.com/";
 
 // One read at a time is what the plugin is: agy takes 5–20 seconds to answer.
 const USAGE_TIMEOUT_MS = Number(process.env.AGSWITCH_USAGE_TIMEOUT_MS) || 60_000;
@@ -102,21 +110,23 @@ function runPowerShell(args, timeout = 240_000) {
   });
 }
 
-// Handed to the OS rather than fetched by the page: this is the button that
-// opens the link in whatever program handles https on this machine (Windows
-// asks to pick one when nothing is set). rundll32 returns at once, so the page
-// is not left waiting for a browser it cannot see.
-function openHttps(url) {
+// Which browser opens https, and how to hand that job to another one. Windows
+// computes the association signature itself, so the script asks the browser
+// first and lands in Settings when the shell keeps the old handler.
+function runBrowsers(args) {
   return new Promise((resolve) => {
     execFile(
-      path.join(process.env.SystemRoot || "C:\\Windows", "System32", "rundll32.exe"),
-      ["url.dll,FileProtocolHandler", url],
-      { windowsHide: true, timeout: 15_000, encoding: "utf8" },
+      powershell,
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", browsersScript, ...args],
+      { windowsHide: true, timeout: 40_000, maxBuffer: 1024 * 1024, encoding: "utf8" },
       (error, stdout, stderr) => {
-        resolve({
-          ok: !error,
-          message: error ? String(stderr || stdout || error.message).trim().slice(0, 300) : "",
-        });
+        const answer = pickJson(stdout);
+        if (answer) {
+          resolve(answer);
+          return;
+        }
+        const said = String(stderr || stdout || error?.message || "浏览器列表没有输出").trim();
+        resolve({ ok: false, message: said.replace(/\s+/g, " ").slice(0, 400) });
       },
     );
   });
@@ -326,7 +336,7 @@ async function readStoredEmail() {
 }
 
 async function readAccountToken(home) {
-  const file = path.join(ACCOUNTS_ROOT, home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const file = path.join(accountsRoot(), home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
   let stat;
   try {
     stat = await fsp.stat(file);
@@ -347,7 +357,7 @@ async function readAccountToken(home) {
 async function scanAccounts() {
   let entries = [];
   try {
-    entries = await fsp.readdir(ACCOUNTS_ROOT, { withFileTypes: true });
+    entries = await fsp.readdir(accountsRoot(), { withFileTypes: true });
   } catch {
     return [];
   }
@@ -455,7 +465,7 @@ function readOne(account) {
     let last = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const usage = await readUsage({ file: agy, home: path.join(ACCOUNTS_ROOT, account.home), timeoutMs: USAGE_TIMEOUT_MS });
+        const usage = await readUsage({ file: agy, home: path.join(accountsRoot(), account.home), timeoutMs: USAGE_TIMEOUT_MS });
         usageByEmail.set(key, usage);
         return { usage };
       } catch (error) {
@@ -619,10 +629,18 @@ async function handle(req, res, port) {
     // One Chinese line, not the page agy printed: the page shows this as it is.
     throw new HttpError(502, entry.failure.message, { kind: entry.failure.kind, ...(entry.failure.link ? { link: entry.failure.link } : {}) });
   }
-  if (url.pathname === "/api/open" && req.method === "POST") {
-    const opened = await openHttps(OPEN_URL);
-    if (!opened.ok) throw new HttpError(500, `没能交给系统的 https 处理程序：${opened.message || "未知错误"}`);
-    return json(req, res, 200, { ok: true, url: OPEN_URL });
+  if (url.pathname === "/api/browsers" && req.method === "GET") {
+    const value = await runBrowsers(["-Json"]);
+    if (value.ok !== true) throw new HttpError(500, value.message || "读不到浏览器列表");
+    return json(req, res, 200, value);
+  }
+  if (url.pathname === "/api/browsers" && req.method === "POST") {
+    const body = await readBody(req);
+    const progId = String(body.progId ?? "").trim();
+    if (!progId) throw new HttpError(400, "缺少浏览器");
+    const value = await runBrowsers(["-Set", progId, "-Json"]);
+    if (value.ok !== true) throw new HttpError(409, value.message || "切换默认浏览器失败", value);
+    return json(req, res, 200, value);
   }
   if (url.pathname === "/api/screenshot" && req.method === "POST") {
     const shot = await takeScreenshot();
@@ -633,6 +651,7 @@ async function handle(req, res, port) {
     const body = await readBody(req);
     const email = String(body.email ?? "").trim();
     if (!email) throw new HttpError(400, "缺少账号");
+    console.log(`[agswitch] switch request email=${email} origin=${req.headers.origin ?? ""} referer=${req.headers.referer ?? ""} ua=${String(req.headers["user-agent"] ?? "").slice(0, 160)} remote=${req.socket.remoteAddress ?? ""}`);
     const result = await switchAccount(email);
     return json(req, res, 200, result);
   }

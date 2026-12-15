@@ -122,5 +122,22 @@ if (accounts.current && accounts.current.source === "live") {
   console.log("switch-to-live check skipped: no live session (Antigravity not running)");
 }
 
+// Which browser opens https, and that asking for the one already used is quiet.
+const browsers = await fetch(`http://127.0.0.1:${info.port}/api/browsers`, { headers }).then((r) => r.json());
+if (browsers.ok !== true) {
+  fail(`/api/browsers: ${JSON.stringify(browsers)}`);
+} else {
+  const listed = browsers.browsers.map((b) => b.name + (b.isCurrent ? "*" : "")).join(", ");
+  console.log(`browsers: ${listed} (https: ${browsers.current.name})`);
+  if (!browsers.browsers.some((b) => b.isCurrent)) fail("no browser marks itself as the https handler");
+  const noop = await fetch(`http://127.0.0.1:${info.port}/api/browsers`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ progId: browsers.current.progId }),
+  }).then((r) => r.json());
+  if (noop.ok !== true || noop.already !== true) fail(`browser no-op switch: ${JSON.stringify(noop)}`);
+  else console.log("browser switch to the current one: already (nothing opened)");
+}
+
 info.server.close();
 console.log(process.exitCode ? "smoke test failed" : "smoke test passed");
