@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findAgy } from "./server/agy.mjs";
 import { pickJson, readUsage } from "./server/usage.mjs";
+import { createAutoSwitch } from "./server/auto.mjs";
 
 // Server tests read the parser through this module.
 export { parseUsageReport, pickJson } from "./server/usage.mjs";
@@ -40,6 +41,10 @@ const APP_STORAGE = process.env.AGSWITCH_APP_STORAGE
   || path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "Antigravity", "app_storage.json");
 const DAEMON_ROOT = process.env.AGSWITCH_DAEMON
   || path.join(os.homedir(), ".gemini", "antigravity", "daemon");
+// The desktop app's own conversations: where it writes down the refusals it got.
+const BRAIN_ROOT = process.env.AGSWITCH_BRAIN_ROOT
+  || path.join(os.homedir(), ".gemini", "antigravity", "brain");
+const AUTO_FILE = path.join(CONFIG_ROOT, "magpie", "page-agswitch-auto.json");
 
 // One read at a time is what the plugin is: agy takes 5–20 seconds to answer.
 const USAGE_TIMEOUT_MS = Number(process.env.AGSWITCH_USAGE_TIMEOUT_MS) || 60_000;
@@ -58,6 +63,7 @@ let savingTags = Promise.resolve();
 let usageByEmail = new Map();
 const usageInFlight = new Map();
 let previousAccounts = [];
+let autoSwitch = null;
 
 class HttpError extends Error {
   constructor(status, message, detail) {
@@ -647,11 +653,18 @@ async function handle(req, res, port) {
     if (!shot.ok) throw new HttpError(500, shot.message || "截图失败");
     return json(req, res, 200, { ok: true, path: shot.path });
   }
+  if (url.pathname === "/api/auto" && req.method === "GET") {
+    return json(req, res, 200, { ok: true, ...(autoSwitch ? autoSwitch.snapshot() : {}) });
+  }
+  if (url.pathname === "/api/auto" && req.method === "POST") {
+    const body = await readBody(req);
+    if (!autoSwitch) throw new HttpError(503, "自动切换还没启动");
+    return json(req, res, 200, { ok: true, ...autoSwitch.setEnabled(body.enabled === true) });
+  }
   if (url.pathname === "/api/switch" && req.method === "POST") {
     const body = await readBody(req);
     const email = String(body.email ?? "").trim();
     if (!email) throw new HttpError(400, "缺少账号");
-    console.log(`[agswitch] switch request email=${email} origin=${req.headers.origin ?? ""} referer=${req.headers.referer ?? ""} ua=${String(req.headers["user-agent"] ?? "").slice(0, 160)} remote=${req.socket.remoteAddress ?? ""}`);
     const result = await switchAccount(email);
     return json(req, res, 200, result);
   }
@@ -711,5 +724,30 @@ export async function startServer(options = {}) {
     `http://127.0.0.1:${actualPort}`,
     `http://localhost:${actualPort}`,
   ]);
+
+  // Watches the desktop app for a quota refusal of the account it is running
+  // and, on a confirmed one, hands the desktop to the next 付费 Pro account.
+  if (!autoSwitch) {
+    autoSwitch = createAutoSwitch({
+      stateFile: AUTO_FILE,
+      tailRoot: BRAIN_ROOT,
+      deps: {
+        readLive: async () => {
+          const live = await readLiveSession();
+          return live ? { email: live.email } : null;
+        },
+        candidates: async () => {
+          const value = await listAccounts(true);
+          return value.accounts.map((row) => {
+            const marks = tagsFor(row.email);
+            return { email: row.email, pro: marks.pro, disabled: marks.disabled };
+          });
+        },
+        switchTo: (email) => switchAccount(email),
+        log: (message) => console.log(`[agswitch] auto: ${message}`),
+      },
+    });
+    autoSwitch.start();
+  }
   return { port: actualPort, server };
 }

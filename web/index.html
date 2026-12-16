@@ -51,8 +51,7 @@
   .current { color: var(--muted); margin: 0 0 16px; min-height: 1.5em; }
   .current b { color: var(--fg); font-weight: 500; }
   .current span { color: var(--muted); }
-  .toolbar { display: flex; gap: 8px; }
-  button {
+  .toolbar { display: flex; gap: 8px; }  button {
     font: inherit;
     border: 1px solid var(--line);
     background: var(--card);
@@ -129,6 +128,10 @@
   .row.current .tag { color: var(--accent); }
   .empty { color: var(--muted); padding: 18px 2px; }
   .error { color: var(--danger); white-space: pre-wrap; padding: 12px 0; }
+  .auto-row { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; }
+  .auto-row span { color: var(--muted); font-size: 12px; }
+  .auto-row span.warn { color: var(--danger); }
+  .auto-row button.on { color: var(--accent); border-color: var(--accent); }
   .notice {
     color: var(--fg);
     background: color-mix(in srgb, #f59e0b 16%, transparent);
@@ -186,6 +189,10 @@
     </div>
   </header>
   <p class="current" id="current">读取中…</p>
+  <div class="auto-row">
+    <button id="auto-toggle" type="button">额度自动切换</button>
+    <span id="auto-line"></span>
+  </div>
   <div class="notice" id="notice" hidden></div>
   <div class="list" id="list"></div>
   <div class="error" id="error" hidden></div>
@@ -221,6 +228,8 @@ const confirmText = document.getElementById("confirm-text");
 const confirmOk = document.getElementById("confirm-ok");
 const confirmCancel = document.getElementById("confirm-cancel");
 const browserSelect = document.getElementById("browser");
+const autoToggle = document.getElementById("auto-toggle");
+const autoLine = document.getElementById("auto-line");
 const maskButton = document.getElementById("mask");
 const shotButton = document.getElementById("shot");
 let busy = false;
@@ -615,8 +624,68 @@ shotButton.addEventListener("click", async () => {
   }
 });
 
+// 额度自动切换: the service watches the desktop app for the refusal it writes
+// down when the running account is out of quota, then hands the desktop to the
+// next 付费 Pro account inside five minutes. The button only turns it off.
+let autoState = null;
+
+function renderAuto(data) {
+  autoState = data;
+  autoToggle.className = data.enabled ? "on" : "";
+  autoToggle.textContent = data.enabled ? "额度自动切换：开" : "额度自动切换：关";
+  autoLine.className = "";
+  if (!data.enabled) {
+    autoLine.textContent = "点一下打开：确认桌面账号报额度不足后，5 分钟内切到下一个付费 Pro 账号";
+    return;
+  }
+  if (data.pending) {
+    const seconds = Math.max(0, Math.round((new Date(data.pending.at).getTime() - Date.now()) / 1000));
+    autoLine.textContent = `${data.pending.from} 报额度不足，${seconds} 秒后切到 ${data.pending.to}`;
+    return;
+  }
+  const last = data.last;
+  if (last) {
+    const at = new Date(last.at);
+    const clock = Number.isNaN(at.getTime())
+      ? ""
+      : `${at.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} `;
+    const tail = last.result === "switched" ? `已切到 ${last.to}` : (last.message || last.result);
+    autoLine.textContent = `${clock}${last.from}：${tail}`;
+    if (last.result === "failed") autoLine.className = "warn";
+    return;
+  }
+  autoLine.textContent = data.account
+    ? `盯着 ${data.account}：桌面应用报 429 才会动手`
+    : "桌面应用没在运行，等它起来再看";
+}
+
+async function loadAuto() {
+  try {
+    renderAuto(await api("/api/auto"));
+  } catch (error) {
+    autoLine.textContent = error.message;
+  }
+}
+
+autoToggle.addEventListener("click", async () => {
+  if (autoToggle.disabled || !autoState) return;
+  autoToggle.disabled = true;
+  try {
+    renderAuto(await api("/api/auto", {
+      method: "POST",
+      body: JSON.stringify({ enabled: !autoState.enabled }),
+    }));
+  } catch (error) {
+    autoLine.textContent = error.message;
+  } finally {
+    autoToggle.disabled = false;
+  }
+});
+
 renderMask();
 loadBrowsers();
+loadAuto();
+setInterval(loadAuto, 5000);
 load();
 </script>
 </body>

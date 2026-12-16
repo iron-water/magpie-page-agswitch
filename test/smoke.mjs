@@ -7,8 +7,19 @@
 // The usage probe really talks to Antigravity's quota endpoint, so it takes
 // 5-20 seconds and needs a signed-in account home.
 
+import fs from "node:fs";
 import http from "node:http";
-import { startServer } from "../server.mjs";
+import os from "node:os";
+import path from "node:path";
+
+// The service now watches the desktop app for a quota refusal and would switch
+// an account when it sees one. This run must never do that, so it gets its own
+// empty tags file (nothing is 付费 Pro there) and its own empty brain folder.
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "agswitch-smoke-"));
+process.env.XDG_CONFIG_HOME = path.join(sandbox, "config");
+process.env.AGSWITCH_BRAIN_ROOT = path.join(sandbox, "brain");
+fs.mkdirSync(process.env.AGSWITCH_BRAIN_ROOT, { recursive: true });
+const { startServer } = await import("../server.mjs");
 
 const PORT = Number(process.env.AGSWITCH_TEST_PORT) || 3499;
 
@@ -139,5 +150,16 @@ if (browsers.ok !== true) {
   else console.log("browser switch to the current one: already (nothing opened)");
 }
 
+// The quota watcher: it must be running, see the live account, and have
+// scheduled nothing — this run has no 付费 Pro tags, so it never could.
+const auto = await fetch(`http://127.0.0.1:${info.port}/api/auto`, { headers }).then((r) => r.json());
+if (auto.ok !== true) {
+  fail(`/api/auto: ${JSON.stringify(auto)}`);
+} else {
+  console.log(`auto switch: ${auto.enabled ? "on" : "off"}, watching ${auto.account || "(no account)"}`);
+  if (auto.pending) fail(`a switch was scheduled during the smoke test: ${JSON.stringify(auto.pending)}`);
+}
+
 info.server.close();
+fs.rmSync(sandbox, { recursive: true, force: true });
 console.log(process.exitCode ? "smoke test failed" : "smoke test passed");
