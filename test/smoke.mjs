@@ -166,6 +166,38 @@ if (auto.ok !== true) {
   if (auto.pending) fail(`a switch was scheduled during the smoke test: ${JSON.stringify(auto.pending)}`);
 }
 
+// 来自哪个浏览器: a browser tag round-trips per account (this run's tags file is
+// its own, so nothing of the user's is touched).
+const sample = accounts.accounts[0];
+if (sample) {
+  const tagged = await fetch(`http://127.0.0.1:${info.port}/api/tags`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: sample.email, tag: "browser", value: "firefox" }),
+  }).then((r) => r.json());
+  if (tagged.ok !== true || tagged.tags?.browser !== "firefox") {
+    fail(`browser tag: ${JSON.stringify(tagged)}`);
+  } else {
+    console.log(`browser tag: ${sample.email} -> ${tagged.tags.browser}`);
+    const listed = await fetch(`http://127.0.0.1:${info.port}/api/accounts`, { headers }).then((r) => r.json());
+    const row = listed.accounts.find((a) => a.email === sample.email);
+    if (row?.tags?.browser !== "firefox") fail(`browser tag did not come back on the list: ${JSON.stringify(row?.tags)}`);
+    const cleared = await fetch(`http://127.0.0.1:${info.port}/api/tags`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ email: sample.email, tag: "browser", value: "" }),
+    }).then((r) => r.json());
+    if (cleared.ok !== true || cleared.tags?.browser !== "") fail(`browser tag clear: ${JSON.stringify(cleared)}`);
+    const refused = await fetch(`http://127.0.0.1:${info.port}/api/tags`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ email: sample.email, tag: "browser", value: "netscape" }),
+    });
+    if (refused.status !== 400) fail(`unknown browser tag answered ${refused.status}, expected 400`);
+    else console.log("browser tag: set / listed / cleared, unknown refused");
+  }
+}
+
 info.server.close();
 fs.rmSync(sandbox, { recursive: true, force: true });
 console.log(process.exitCode ? "smoke test failed" : "smoke test passed");

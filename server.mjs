@@ -52,6 +52,9 @@ const USAGE_TIMEOUT_MS = Number(process.env.AGSWITCH_USAGE_TIMEOUT_MS) || 60_000
 // so a second call costs little. A timeout already spent the whole budget.
 const QUICK_RETRY = new Set(["network", "empty"]);
 const ACCOUNT_CACHE_MS = 2000;
+// The browser an account is tagged with. The same four the browser picker
+// colours: firefox purple, edge green, chrome yellow, brave red.
+const BROWSER_TAGS = new Set(["firefox", "edge", "chrome", "brave"]);
 
 let OWN = new Set();
 let html = "";
@@ -167,16 +170,20 @@ async function loadTags() {
       if (typeof email !== "string") continue;
       let pro = "free";
       let disabled = false;
+      let browser = "";
       if (Array.isArray(value)) {
         pro = value.includes("pro") ? "paid" : "free";
         disabled = value.includes("disabled");
       } else if (value && typeof value === "object") {
         pro = value.pro === "paid" ? "paid" : "free";
         disabled = value.disabled === true;
+        browser = BROWSER_TAGS.has(String(value.browser ?? "").toLowerCase())
+          ? String(value.browser).toLowerCase()
+          : "";
       } else {
         continue;
       }
-      if (pro === "paid" || disabled) tags[email.trim().toLowerCase()] = { pro, disabled };
+      if (pro === "paid" || disabled || browser) tags[email.trim().toLowerCase()] = { pro, disabled, browser };
     }
   } catch {
     // No file yet, or it is unreadable; starting empty is fine.
@@ -188,6 +195,7 @@ function tagsFor(email) {
   return {
     pro: saved?.pro === "paid" ? "paid" : "free",
     disabled: saved?.disabled === true,
+    browser: BROWSER_TAGS.has(saved?.browser) ? saved.browser : "",
   };
 }
 
@@ -616,12 +624,18 @@ async function handle(req, res, port) {
     const email = String(body.email ?? "").trim();
     const tag = String(body.tag ?? "");
     if (!email || email.length > 320) throw new HttpError(400, "缺少账号");
-    if (tag !== "pro" && tag !== "disabled") throw new HttpError(400, "未知标签");
+    if (tag !== "pro" && tag !== "disabled" && tag !== "browser") throw new HttpError(400, "未知标签");
     const key = email.toLowerCase();
-    const current = tags[key] || { pro: "free", disabled: false };
+    const current = { ...(tags[key] || { pro: "free", disabled: false, browser: "" }) };
     if (tag === "pro") current.pro = current.pro === "paid" ? "free" : "paid";
-    else current.disabled = !current.disabled;
-    if (current.pro === "paid" || current.disabled) tags[key] = current;
+    else if (tag === "disabled") current.disabled = !current.disabled;
+    else {
+      // 来自哪个浏览器: the value is set outright, empty clears it.
+      const browser = String(body.value ?? "").trim().toLowerCase();
+      if (browser && !BROWSER_TAGS.has(browser)) throw new HttpError(400, "未知浏览器");
+      current.browser = browser;
+    }
+    if (current.pro === "paid" || current.disabled || current.browser) tags[key] = current;
     else delete tags[key];
     await queueTagsSave();
     return json(req, res, 200, { ok: true, email, tags: tagsFor(email) });

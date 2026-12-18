@@ -386,7 +386,7 @@ function render(data) {
 
     const chips = document.createElement("div");
     chips.className = "chips";
-    const active = account.tags || { pro: "free", disabled: false };
+    const active = account.tags || { pro: "free", disabled: false, browser: "" };
 
     const probing = usageBusy.has(account.email);
     const usageChip = document.createElement("button");
@@ -413,6 +413,19 @@ function render(data) {
     disabledChip.textContent = "已禁用";
     disabledChip.addEventListener("click", () => toggleTag(account.email, "disabled"));
     chips.appendChild(disabledChip);
+
+    // 来自哪个浏览器: a coloured tag per account, same four colours as the
+    // browser picker (firefox purple, edge green, chrome yellow, brave red).
+    const browserChip = document.createElement("button");
+    browserChip.type = "button";
+    const family = String(active.browser || "").toLowerCase();
+    browserChip.className = "chip btag" + (BROWSER_FAMILIES.has(family) ? " " + family : "");
+    browserChip.textContent = BROWSER_FAMILIES.has(family) ? family : "来自哪个浏览器";
+    browserChip.title = BROWSER_FAMILIES.has(family)
+      ? `来自 ${family}；点一下换成下一个`
+      : "点一下标记这个账号来自哪个浏览器（firefox → edge → chrome → brave）";
+    browserChip.addEventListener("click", () => cycleBrowserTag(account.email, family));
+    chips.appendChild(browserChip);
 
     body.appendChild(chips);
     if (account.usage && account.usage.windows && account.usage.windows.length) {
@@ -560,6 +573,27 @@ async function toggleTag(email, tag) {
   }
 }
 
+// 来自哪个浏览器: cycles 未设置 → firefox → edge → chrome → brave → 未设置.
+async function cycleBrowserTag(email, current) {
+  if (busy || !state) return;
+  const index = BROWSER_ORDER.indexOf(current);
+  const next = index < 0
+    ? BROWSER_ORDER[0]
+    : (index + 1 < BROWSER_ORDER.length ? BROWSER_ORDER[index + 1] : "");
+  showError("");
+  try {
+    const result = await api("/api/tags", {
+      method: "POST",
+      body: JSON.stringify({ email, tag: "browser", value: next }),
+    });
+    const account = state.accounts.find((row) => row.email === email);
+    if (account) account.tags = result.tags;
+    render(state);
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
 function askSwitch(email, button) {
   if (busy) return;
   pending = { email, button };
@@ -613,6 +647,7 @@ document.getElementById("refresh").addEventListener("click", refresh);
 // choice behind its own signature, so the answer says whether it really
 // changed or only opened the page where the pick is made.
 const BROWSER_FAMILIES = new Set(["firefox", "edge", "chrome", "brave"]);
+const BROWSER_ORDER = ["firefox", "edge", "chrome", "brave"];
 
 // 来自哪个浏览器：每个浏览器前面带一个彩色标签
 // firefox 紫 · edge 绿 · chrome 黄 · brave 红

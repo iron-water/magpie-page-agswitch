@@ -1,6 +1,6 @@
 {
   "name": "magpie-page-agswitch",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "magpie page plugin: switch Antigravity desktop between the Google accounts stored by magpie's agy-cli plugin, read every account's current usage slots in one sweep, and keep manual account tags.",
   "author": "iron-water",
   "type": "module",
