@@ -22,8 +22,11 @@ sidebar.
 
 The toolbar has a browser picker and three buttons:
 
-- **浏览器** — a list of the browsers installed here (Edge, Chrome, Firefox, …)
-  with the one that opens https links right now selected. Pick another and it is
+- **浏览器** — a list of the browsers installed here (Edge, Chrome, Firefox, Brave, …)
+  with the one that opens https links right now selected. Each entry carries a
+  coloured tag saying which browser it is: **firefox purple**, **edge green**,
+  **chrome yellow**, **brave red** (read off the ProgId, the name and the exe, so
+  a browser installed anywhere is still tagged). Pick another and it is
   asked to take the job over. Windows has not let a program set this
   association silently since Windows 8 (the choice sits in `UserChoice` behind a
   signature only the shell can make — Chrome's, Edge's and Firefox's own "make

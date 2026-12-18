@@ -140,7 +140,13 @@ if (browsers.ok !== true) {
 } else {
   const listed = browsers.browsers.map((b) => b.name + (b.isCurrent ? "*" : "")).join(", ");
   console.log(`browsers: ${listed} (https: ${browsers.current.name})`);
+  console.log(`browser families: ${browsers.browsers.map((b) => `${b.family || "?"}=${b.name}`).join(", ")}`);
   if (!browsers.browsers.some((b) => b.isCurrent)) fail("no browser marks itself as the https handler");
+  const known = new Set(["firefox", "edge", "chrome", "brave", ""]);
+  for (const browser of browsers.browsers) {
+    if (!known.has(String(browser.family ?? ""))) fail(`unknown browser family for ${browser.name}: ${browser.family}`);
+  }
+  if (!known.has(String(browsers.current.family ?? ""))) fail(`current browser has no family: ${browsers.current.family}`);
   const noop = await fetch(`http://127.0.0.1:${info.port}/api/browsers`, {
     method: "POST",
     headers,

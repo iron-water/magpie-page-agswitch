@@ -33,6 +33,23 @@ function Get-UserChoiceProgId {
   try { return [string](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).ProgId } catch { return '' }
 }
 
+<#
+  Which browser a handler belongs to, so the page can tag it (firefox purple,
+  edge green, chrome yellow, brave red). Read off the ProgId, the name and the
+  exe rather than a fixed table: a browser can be installed anywhere.
+#>
+function Get-BrowserFamily {
+  param([string]$ProgId, [string]$Name, [string]$Exe)
+  $leaf = ''
+  if (-not [string]::IsNullOrWhiteSpace($Exe)) { $leaf = [IO.Path]::GetFileName($Exe) }
+  $text = ("$ProgId $Name $leaf").ToLowerInvariant()
+  if ($text -match 'brave') { return 'brave' }
+  if ($text -match 'firefox|mozilla') { return 'firefox' }
+  if ($text -match 'msedge|microsoft[ _-]?edge') { return 'edge' }
+  if ($text -match 'chrome|chromium') { return 'chrome' }
+  return ''
+}
+
 function Get-CommandExe {
   param([string]$Command)
   if ([string]::IsNullOrWhiteSpace($Command)) { return '' }
@@ -79,6 +96,7 @@ function Get-Browsers {
         name   = $name
         exe    = Get-CommandExe $command
         app    = $client.PSChildName
+        family = Get-BrowserFamily $progId $name (Get-CommandExe $command)
       }
     }
   }
@@ -155,12 +173,14 @@ function Get-StatusValue {
     current  = [pscustomobject]@{
       progId = $https
       name   = Get-NameForProgId $https $current
+      family = if ($current) { $current.family } else { '' }
     }
     browsers = @($browsers | ForEach-Object {
         [pscustomobject]@{
           progId = $_.progId
           name   = $_.name
           exe    = $_.exe
+          family = $_.family
           isCurrent = ($_.progId -ieq $https)
         }
       })

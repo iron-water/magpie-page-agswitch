@@ -74,6 +74,49 @@
   }
   select:hover { border-color: var(--muted); }
   select:disabled { cursor: default; opacity: .55; }
+  .picker { position: relative; }
+  .picker > button {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 10px;
+  }
+  .picker .caret { color: var(--muted); font-size: 10px; }
+  .picker .menu {
+    position: absolute; top: calc(100% + 6px); right: 0;
+    min-width: 230px;
+    display: grid; gap: 2px;
+    padding: 5px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 14px 34px rgba(0,0,0,.18);
+    z-index: 20;
+  }
+  .picker .menu[hidden] { display: none; }
+  .picker .item {
+    display: flex; align-items: center; gap: 8px;
+    width: 100%;
+    border: 0; border-radius: 7px;
+    padding: 7px 8px;
+    text-align: left;
+  }
+  .picker .item:hover { background: color-mix(in srgb, var(--fg) 8%, transparent); }
+  .picker .item.on { font-weight: 600; }
+  .picker .pick-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .picker .pick-mark { color: var(--muted); font-size: 11px; }
+  /* 浏览器标签：firefox 紫 · edge 绿 · chrome 黄 · brave 红 */
+  .btag {
+    flex: none;
+    font: 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: .02em;
+    padding: 3px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .btag.firefox { color: #a855f7; border-color: #a855f7; background: color-mix(in srgb, #a855f7 16%, transparent); }
+  .btag.edge { color: #22c55e; border-color: #22c55e; background: color-mix(in srgb, #22c55e 16%, transparent); }
+  .btag.chrome { color: #eab308; border-color: #eab308; background: color-mix(in srgb, #eab308 16%, transparent); }
+  .btag.brave { color: #ef4444; border-color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }
   .list { display: grid; gap: 8px; }
   .row {
     display: flex; align-items: center; gap: 12px;
@@ -182,7 +225,13 @@
   <header>
     <h1>Antigravity 账号</h1>
     <div class="toolbar">
-      <select id="browser" title="切换打开 https 链接的浏览器"></select>
+      <div class="picker" id="browser-picker">
+        <button id="browser-button" type="button" aria-haspopup="listbox" aria-expanded="false">
+          <span id="browser-current"></span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="menu" id="browser-menu" role="listbox" hidden></div>
+      </div>
       <button id="mask" type="button">打码</button>
       <button id="shot" type="button">截图</button>
       <button id="refresh" type="button">刷新</button>
@@ -227,7 +276,10 @@ const confirmEl = document.getElementById("confirm");
 const confirmText = document.getElementById("confirm-text");
 const confirmOk = document.getElementById("confirm-ok");
 const confirmCancel = document.getElementById("confirm-cancel");
-const browserSelect = document.getElementById("browser");
+const browserPicker = document.getElementById("browser-picker");
+const browserButton = document.getElementById("browser-button");
+const browserCurrent = document.getElementById("browser-current");
+const browserMenu = document.getElementById("browser-menu");
 const autoToggle = document.getElementById("auto-toggle");
 const autoLine = document.getElementById("auto-line");
 const maskButton = document.getElementById("mask");
@@ -560,16 +612,52 @@ document.getElementById("refresh").addEventListener("click", refresh);
 // 切换浏览器: which program opens https on this machine. Windows keeps that
 // choice behind its own signature, so the answer says whether it really
 // changed or only opened the page where the pick is made.
+const BROWSER_FAMILIES = new Set(["firefox", "edge", "chrome", "brave"]);
+
+// 来自哪个浏览器：每个浏览器前面带一个彩色标签
+// firefox 紫 · edge 绿 · chrome 黄 · brave 红
+function browserTag(browser) {
+  const family = String(browser.family || "").toLowerCase();
+  const tag = document.createElement("span");
+  tag.className = "btag" + (BROWSER_FAMILIES.has(family) ? " " + family : "");
+  tag.textContent = BROWSER_FAMILIES.has(family) ? family : (browser.name || "?");
+  return tag;
+}
+
 function renderBrowsers(data) {
-  browserSelect.textContent = "";
+  browserCurrent.textContent = "";
+  browserCurrent.appendChild(browserTag({ family: data.current.family, name: data.current.name }));
+  const currentName = document.createElement("span");
+  currentName.className = "pick-name";
+  currentName.textContent = data.current.name || "未设置";
+  browserCurrent.appendChild(currentName);
+
+  browserMenu.textContent = "";
   for (const browser of data.browsers) {
-    const option = document.createElement("option");
-    option.value = browser.progId;
-    option.textContent = browser.name;
-    option.selected = browser.isCurrent;
-    browserSelect.appendChild(option);
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "item" + (browser.isCurrent ? " on" : "");
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", browser.isCurrent ? "true" : "false");
+    item.appendChild(browserTag(browser));
+    const label = document.createElement("span");
+    label.className = "pick-name";
+    label.textContent = browser.name;
+    item.appendChild(label);
+    if (browser.isCurrent) {
+      const mark = document.createElement("span");
+      mark.className = "pick-mark";
+      mark.textContent = "当前";
+      item.appendChild(mark);
+    }
+    item.addEventListener("click", () => {
+      closeBrowserMenu();
+      if (browser.isCurrent) return;
+      switchBrowser(browser.progId);
+    });
+    browserMenu.appendChild(item);
   }
-  browserSelect.title = `https 现在由 ${data.current.name} 打开；选另一个就切换`;
+  browserButton.title = `https 现在由 ${data.current.name} 打开；选另一个就切换`;
 }
 
 async function loadBrowsers() {
@@ -580,10 +668,34 @@ async function loadBrowsers() {
   }
 }
 
-browserSelect.addEventListener("change", async () => {
-  if (browserSelect.disabled) return;
-  const progId = browserSelect.value;
-  browserSelect.disabled = true;
+function openBrowserMenu() {
+  browserMenu.hidden = false;
+  browserButton.setAttribute("aria-expanded", "true");
+}
+
+function closeBrowserMenu() {
+  browserMenu.hidden = true;
+  browserButton.setAttribute("aria-expanded", "false");
+}
+
+browserButton.addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (browserMenu.hidden) openBrowserMenu();
+  else closeBrowserMenu();
+});
+
+document.addEventListener("click", (event) => {
+  if (browserMenu.hidden) return;
+  if (!browserPicker.contains(event.target)) closeBrowserMenu();
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !browserMenu.hidden) closeBrowserMenu();
+});
+
+async function switchBrowser(progId) {
+  if (browserButton.disabled) return;
+  browserButton.disabled = true;
   showError("");
   try {
     const result = await api("/api/browsers", {
@@ -594,10 +706,10 @@ browserSelect.addEventListener("change", async () => {
   } catch (error) {
     showError(error.message);
   } finally {
-    browserSelect.disabled = false;
+    browserButton.disabled = false;
     await loadBrowsers();
   }
-});
+}
 
 // 打码: one click masks every account name on the page, including in a
 // screenshot taken afterwards.
